@@ -1,0 +1,19 @@
+[package]
+name = "netdock"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_UI_Controls_Dialogs", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_SystemServices", "Win32_UI_Controls", "Win32_Graphics_Gdi"] }
+
+[target.'cfg(not(windows))'.dependencies]
+sysinfo = { version = "0.37", default-features = false, features = ["network"] }

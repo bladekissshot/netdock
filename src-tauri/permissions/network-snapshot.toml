@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-network-snapshot"
+description = "Read anonymized local network interface rates."
+commands.allow = ["network_snapshot"]
