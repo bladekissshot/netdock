@@ -78,6 +78,14 @@ pub(super) fn read() -> Option<Vec<InterfaceCounters>> {
 }
 
 fn interface_label(row: &MIB_IF_ROW2) -> &'static str {
+    // Classify locally, never send the adapter's native name or description to the UI.
+    let description = String::from_utf16_lossy(&row.Description).to_ascii_lowercase();
+    if description.contains("tap-windows")
+        || description.contains("wintun")
+        || description.contains("openconnect")
+    {
+        return "VPN 网卡";
+    }
     const HARDWARE_INTERFACE: u8 = 1; // The first bit in the MIB_IF_ROW2 status bitfield.
     if row.TunnelType != TUNNEL_TYPE_NONE || row.Type == IF_TYPE_TUNNEL {
         return "隧道";

@@ -1,12 +1,14 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod bindings;
+mod codex;
 mod network;
+mod oc;
+mod singbox;
 
-use std::sync::Mutex;
+use std::sync::{atomic::Ordering::SeqCst, Mutex};
 
 use network::{NetworkSampler, NetworkSnapshot};
-use serde::Deserialize;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
@@ -21,37 +23,110 @@ async fn network_snapshot(
     sampler.snapshot()
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum BindingAction {
-    Version,
-    Bind,
-    Unbind,
-}
-
-// Serialize the native picker and all access to the local binding records.
 struct BindingAccess(Mutex<()>);
 
 #[tauri::command]
-async fn application_binding(
+async fn codex_manage(app: AppHandle, action: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || codex::handle(&app, &action))
+        .await
+        .map_err(|_| "Codex 切换操作中断，请核对配置".to_string())?
+}
+
+#[tauri::command]
+async fn singbox(
     app: AppHandle,
-    id: String,
-    action: BindingAction,
-) -> Result<Option<String>, &'static str> {
-    if !matches!(id.as_str(), "proxy" | "vpn" | "rules") {
-        return Err("仅托管应用可以绑定本机安装");
+    action: String,
+    plan: Option<singbox::Plan>,
+    group: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || singbox::handle(&app, &action, plan, group))
+        .await
+        .map_err(|_| "sing-box 操作中断，请重新查看状态".to_string())?
+}
+
+#[tauri::command]
+async fn singbox_app_file(app: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || singbox::choose_app(&app))
+        .await
+        .map_err(|_| "应用选择中断".to_string())?
+}
+
+#[tauri::command]
+async fn openconnect_file(app: AppHandle, kind: String) -> oc::Result<Option<String>> {
+    #[cfg(not(windows))]
+    {
+        let _ = (app, kind);
+        Err("仅 Windows 支持证书选择")
     }
+    #[cfg(windows)]
     tauri::async_runtime::spawn_blocking(move || {
-        let access = app.state::<BindingAccess>();
-        let _lock = access.0.lock().map_err(|_| "安装绑定暂时不可用")?;
-        match action {
-            BindingAction::Version => bindings::version(&app, &id),
-            BindingAction::Bind => bindings::bind(&app, &id),
-            BindingAction::Unbind => bindings::unbind(&app, &id).map(|_| None),
+        if tauri::is_dev() {
+            return Err("请使用打包版管理证书");
         }
+        let (label, filter) = match kind.as_str() {
+            "caFile" => ("选择 CA 证书", "CA 证书\0*.pem;*.crt;*.cer;*.der\0\0"),
+            "certificate" => (
+                "选择客户端证书",
+                "客户端证书\0*.pem;*.crt;*.cer;*.der;*.p12;*.pfx\0\0",
+            ),
+            "keyFile" => ("选择客户端密钥文件", "密钥文件\0*.key;*.pem;*.der\0\0"),
+            _ => return Err("不支持该文件类型"),
+        };
+        let access = app.state::<BindingAccess>();
+        let _lock = access.0.try_lock().map_err(|_| "已有文件选择窗口")?;
+        let Some(path) = bindings::choose_file(&app, label, filter)? else {
+            return Ok(None);
+        };
+        bindings::check_local_file(&path)?;
+        Ok(Some(path.to_str().ok_or("路径编码不受支持")?.to_owned()))
     })
     .await
-    .map_err(|_| "应用绑定操作中断")?
+    .map_err(|_| "选择文件失败")?
+}
+
+#[tauri::command]
+fn openconnect_output(clear: bool) -> oc::Result<serde_json::Value> {
+    #[cfg(windows)]
+    {
+        serde_json::to_value(oc::output(clear)?).map_err(|_| "无法读取 CLI 输出")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = clear;
+        Ok(serde_json::json!([]))
+    }
+}
+
+#[tauri::command]
+fn openconnect_report(
+    state: State<'_, oc::Controller>,
+    clear: bool,
+) -> oc::Result<oc::diagnostics::Report> {
+    oc::report(&state, clear)
+}
+
+#[tauri::command]
+async fn openconnect_disconnect(app: AppHandle, session: String) -> oc::Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        oc::disconnect(&app.state::<oc::Controller>(), &session)
+    })
+    .await
+    .map_err(|_| "断开请求未完成")?
+}
+
+// Polling never loads a credential or replays a saved action.
+#[tauri::command]
+async fn openconnect_instance() -> oc::Instance {
+    tauri::async_runtime::spawn_blocking(oc::instance)
+        .await
+        .unwrap_or(oc::Instance::Unknown)
+}
+
+#[tauri::command]
+async fn openconnect(app: AppHandle, request: oc::Request) -> oc::Result<oc::View> {
+    tauri::async_runtime::spawn_blocking(move || oc::handle(&app, request))
+        .await
+        .map_err(|_| "OpenConnect 操作中断，未重试")?
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -62,29 +137,68 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+fn request_exit(app: &AppHandle) {
+    let state = app.state::<oc::Controller>();
+    if state.exiting.swap(true, SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<oc::Controller>();
+        match codex::shutdown(&app)
+            .and_then(|_| singbox::shutdown(&app))
+            .and_then(|_| oc::shutdown(&app))
+        {
+            Ok(()) => {
+                state.finished.store(true, SeqCst);
+                app.exit(0);
+            }
+            Err(_) => {
+                state.exiting.store(false, SeqCst);
+                show_main_window(&app);
+            }
+        }
+    });
+}
+
 fn main() {
+    #[cfg(windows)]
+    oc::worker();
+    #[cfg(windows)]
+    singbox::runtime::worker();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_main_window(app)
         }))
         .manage(Mutex::new(NetworkSampler::default()))
         .manage(BindingAccess(Mutex::new(())))
+        .manage(oc::Controller::default())
+        .manage(singbox::Controller::default())
+        .manage(codex::Controller::default())
         .setup(|app| {
+            singbox::monitor(app.handle().clone());
             let show = MenuItem::with_id(app, "show", "显示 NetDock", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出并断开托管连接", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
             let mut tray = TrayIconBuilder::new()
                 .tooltip("NetDock")
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_main_window(app),
-                    "quit" => app.exit(0),
+                    "quit" => request_exit(app),
                     _ => {}
                 });
             if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
+            #[cfg(windows)]
+            {
+                let handle = app.handle().clone();
+                std::thread::Builder::new()
+                    .name("oc-reconcile".into())
+                    .spawn(move || oc::startup(handle))?;
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -95,8 +209,24 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             network_snapshot,
-            application_binding
+            codex_manage,
+            singbox,
+            singbox_app_file,
+            openconnect_instance,
+            openconnect_report,
+            openconnect_output,
+            openconnect_disconnect,
+            openconnect_file,
+            openconnect
         ])
-        .run(tauri::generate_context!())
-        .expect("NetDock 启动失败");
+        .build(tauri::generate_context!())
+        .expect("NetDock 启动失败")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if !app.state::<oc::Controller>().finished.load(SeqCst) {
+                    api.prevent_exit();
+                    request_exit(app);
+                }
+            }
+        });
 }

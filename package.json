@@ -7,7 +7,9 @@
     "prepare": "tauri icon src/app-icon.svg --output src-tauri/gen/icons",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test": "node --test tests/*.test.mjs",
+    "build:desktop": "tauri build --debug --no-bundle",
+    "postbuild:desktop": "node scripts/publish-desktop.mjs",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

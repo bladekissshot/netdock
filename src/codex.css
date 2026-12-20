@@ -1,0 +1,54 @@
+.cx-panel { container-type: inline-size; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere }
+.cx-panel p { line-height: 1.7 }
+.cx-panel .grow { min-width: 0 }
+.cx-panel .link, .cx-panel .primary, .cx-panel .secondary { justify-content: center; white-space: nowrap; gap: 6px; flex-shrink: 0 }
+.cx-panel .icon { color: var(--muted); width: 31px; height: 31px; border-radius: 7px }
+.cx-banner, .cx-title, .cx-feedback, .cx-links, .cx-item, .cx-details summary { display: flex; align-items: center; gap: 12px }
+.cx-banner { background: #f1f6ff; border: 1px solid #dbe7fc; padding: 15px 16px; border-radius: 11px; flex-wrap: wrap }
+.cx-banner strong { display: block; font-size: 17px; font-weight: 620; color: #1b3765 }
+.cx-banner .grow { flex-basis: 143px }
+.cx-banner .primary { padding: 10px 15px }
+.cx-symbol { width: 41px; height: 41px; border-radius: 10px; display: grid; place-items: center; background: white; border: 1px solid #dbe7fc; color: #2b60ca }
+.cx-guidance { margin-block: 12px 17px; padding-inline: 2px }
+.cx-guidance p + p { margin-top: 4px }
+.cx-guidance .cx-caution { color: #9d540b; font-weight: 550 }
+.cx-guidance button { margin-top: 8px }
+.cx-feedback { background: #edf4ff; color: #2854a0; padding: 12px 14px; border-radius: 9px; gap: 9px; margin-block: 12px; white-space: pre-line }
+.cx-feedback .secondary { padding: 5px 11px }
+.cx-feedback small { color: #445e87 }
+.cx-panel .cx-warning { color: #954310; background: #fff4e6 }
+@keyframes cx-spin { to { transform: rotate(360deg) } }
+@media (prefers-reduced-motion: no-preference) {
+  .cx-spinner { animation: cx-spin 1s linear infinite }
+}
+.cx-title { border-top: 1px solid var(--line); padding-block: 12px 5px; gap: 7px }
+.cx-title .secondary { padding: 7px 12px }
+.cx-item { min-height: 59px; padding-block: 7px; color: #536c8e }
+.cx-item + .cx-item { border-top: 1px solid #edf1f6 }
+.cx-item b, .cx-details summary b { color: #26374f }
+.cx-item .grow small { margin-top: 0 }
+.cx-item > span { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted) }
+.cx-item .cx-ok { color: #087759 }
+.cx-item .cx-warn { color: #9d540b }
+.cx-links { justify-content: space-between; flex-wrap: wrap; padding-block: 6px 15px; gap: 6px }
+.cx-details { border-top: 1px solid var(--line) }
+.cx-details summary { color: var(--muted); list-style: none; cursor: pointer; padding: 14px 0; gap: 8px }
+.cx-details summary::-webkit-details-marker { display: none }
+.cx-details summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px }
+.cx-details[open] summary svg:last-child { transform: rotate(180deg) }
+.cx-details dl { margin: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 10px 22px; background: #f5f8fc; border-radius: 9px; padding: 14px }
+.cx-details dl div { display: flex; align-items: center; justify-content: space-between; font-size: 12px; gap: 8px }
+.cx-details dt { color: var(--muted) }
+.cx-details dd { margin: 0; color: #274368 }
+.cx-details p { margin: 9px 0 13px }
+@container (max-width: 475px) {
+  .cx-banner { gap: 8px; padding: 12px }
+  .cx-banner .primary { padding-inline: 10px }
+  .cx-symbol { width: 34px; height: 34px }
+  .cx-banner strong { font-size: 15px }
+  .cx-details dl { grid-template-columns: 1fr }
+}
+@container (max-width: 398px) {
+  .cx-banner .primary { width: 100% }
+  .cx-details summary small { max-width: 42%; text-align: right }
+}

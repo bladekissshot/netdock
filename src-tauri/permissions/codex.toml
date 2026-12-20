@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-codex"
+description = "Switch Codex provider with managed ISP checks and official browser login."
+commands.allow = ["codex_manage"]

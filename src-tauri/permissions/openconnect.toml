@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-openconnect"
+description = "Manage a single NetDock-owned OpenConnect profile; no generic command, file or credential access."
+commands.allow = ["openconnect", "openconnect_instance", "openconnect_report", "openconnect_output", "openconnect_disconnect", "openconnect_file"]

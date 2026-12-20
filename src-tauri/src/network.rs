@@ -14,6 +14,11 @@ mod source;
 
 use source::InterfaceKey;
 
+#[cfg(windows)]
+pub(crate) fn vpn_active() -> Option<bool> {
+    source::read().map(|items| items.iter().any(|nic| nic.label == "VPN 网卡"))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NetworkSnapshot {

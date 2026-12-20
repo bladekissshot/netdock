@@ -1,4 +1,12 @@
 .app-center { display: grid; gap: var(--gap); grid-template-columns: minmax(240px, 30%) minmax(0, 1fr); align-items: start }
+@media (min-width: 751px) {
+  .box-center { grid-template-columns: clamp(175px,18vw,224px) minmax(0,1fr) }
+  .box-center .catalog { padding-inline: 12px }
+  .box-center .catalog .row { gap: 8px; padding-inline: 5px }
+  .box-center .catalog .mark { width: 28px; height: 28px }
+  .box-center .catalog .grow small { font-size: 11px }
+  .box-center .product .panel-head { margin-bottom: 5px }
+}
 .catalog h3, .product h3 { font-size: 14px; gap: 8px }
 .catalog h3 { color: var(--muted); font-size: 13px; margin: 4px 0 12px }
 .catalog h3:nth-of-type(2) { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 20px }
@@ -10,15 +18,11 @@
 .product .row { min-height: 46px }
 .section-block { padding: 20px 0; border-top: 1px solid var(--line) }
 .section-block h3, .section-block .row { margin-bottom: 8px }
-.section-block p, .demo-hint { font-size: 13px; line-height: 1.85 }
+.section-block p { font-size: 13px; line-height: 1.85 }
 .section-block strong { display: block; margin-top: 14px; font-weight: 550 }
 .product [role=alert] { color: #ac4f0c }
 .product p[role=alert] { margin-top: 15px }
 .app-buttons { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 16px; align-items: center }
-.editor { background: #f5f8fe; padding: 18px; border-radius: 10px }
-.editor .segmented { width: fit-content; margin-top: 14px }
-.editor > button, .section-block > .link { margin-top: 12px }
-.demo-hint { padding-top: 16px; margin-top: 22px; border-top: 1px solid var(--line) }
 @media (max-width: 750px) {
   .app-center { grid-template-columns: 1fr }
   .catalog { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 2px }

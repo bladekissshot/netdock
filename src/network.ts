@@ -11,29 +11,17 @@ export interface Nic {
 export interface Snapshot { sampledAt: number; interfaces: Nic[] }
 export const interval = 2000
 export const samples = 31
-const wave = [2.4, 2, 3.4, 2.9, 5.2, 5.9, 4.1, 3.6, 4.5, 3.2, 3.3, 4.4, 7, 6.1, 4.2, 3.7, 4.8, 6.9, 8.7, 7.9, 5.5, 5.1, 3.7, 4.9, 4.3, 5.8, 6.4, 5.9, 7.8, 6.9, 6.28]
-function example(tick: number, sampledAt: number): Snapshot {
-  const point = (offset: number) => wave[(tick + offset) % wave.length] * 1e6
-  return { sampledAt, interfaces: [
-    { id: 'wifi', name: 'Wi-Fi', rxBps: point(0), txBps: point(4) / 3 },
-    { id: 'tunnel', name: 'VPN 隧道', rxBps: point(10) / 5, txBps: point(18) / 9 },
-  ] }
-}
-
-// Separate live and sample histories. Missing readings must not turn into zeroes.
-export function useNetwork(demo: boolean) {
-  const [history, setHistory] = useState<Snapshot[]>(() => demo ? Array.from({ length: samples },
-    (_, i) => example(i, Date.now() - interval * (samples - 1 - i))) : [])
+export function useNetwork() {
+  const [history, setHistory] = useState<Snapshot[]>([])
   const [error, setError] = useState(false)
   useEffect(() => {
     let stopped = false
     let pending = false
-    let tick = samples
     const sample = async () => {
       if (pending) return
       pending = true
       try {
-        const frame = demo ? example(tick++, Date.now()) : await invoke<Snapshot>('network_snapshot')
+        const frame = await invoke<Snapshot>('network_snapshot')
         if (stopped) return
         setHistory(previous => [...previous, frame].filter(f => frame.sampledAt - f.sampledAt < samples * interval).slice(-samples))
         setError(false)
@@ -43,10 +31,10 @@ export function useNetwork(demo: boolean) {
         pending = false
       }
     }
-    if (!demo) void sample()
+    void sample()
     const timer = window.setInterval(sample, interval)
     return () => { stopped = true; clearInterval(timer) }
-  }, [demo])
+  }, [])
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), interval)

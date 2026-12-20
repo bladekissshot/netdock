@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "Local main window: interface sampling and managed installation bindings.",
+  "description": "Local main window: interface sampling, sing-box and OpenConnect.",
   "windows": ["main"],
-  "permissions": ["allow-network-snapshot", "allow-application-binding"]
+  "permissions": ["allow-network-snapshot", "allow-singbox", "allow-openconnect", "allow-codex"]
 }

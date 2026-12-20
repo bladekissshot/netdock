@@ -1,0 +1,45 @@
+.oc-header, .oc-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 12px }
+.oc-header .grow { min-width: 180px }
+.oc .icon { color: var(--muted) }
+.oc p { margin-top: 9px; line-height: 1.75 }
+.oc [role=alert] { color: #a94d08 }
+.oc [role=status] { color: #315eb3 }
+.oc-meta { margin: 15px 0; padding: 12px 14px; background: #f5f8fc; border-radius: 10px; justify-content: space-between; font-size: 12px; color: var(--muted) }
+.oc-meta b { color: #25426d; margin-left: 3px }
+.oc-meta b.ok { color: #078563 }
+.oc-meta b.warn { color: #a94d08 }
+.oc .oc-header .oc-connected { color: #087a57; display: inline-flex; align-items: center; gap: 7px }
+.oc-connected::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: #09a771 }
+.oc-setup { background: #fff8ed; padding: 15px 17px; border-radius: 10px; margin-bottom: 16px }
+.oc-setup h3 { color: #8f4706 }
+.oc-setup p { font-size: 13px; color: #73522c }
+.oc-setup code { overflow-wrap: anywhere }
+.oc-header .grow small { font-size: 13px; margin-top: 4px }
+.oc fieldset { border: 0; margin: 0; padding: 0; min-width: 0 }
+.oc label { display: grid; gap: 7px; margin-top: 17px; font-size: 13px }
+.oc input:not([type=checkbox]), .oc select { width: 100%; min-width: 0; box-sizing: border-box; background: white; border: 1px solid #d7dfec; border-radius: 8px; padding: 10px; font: inherit; color: inherit }
+.oc input:focus { outline: 2px solid var(--blue); outline-offset: 1px }
+.oc input::placeholder { color: #8292ab }
+.oc-target { max-width: 70%; overflow-wrap: anywhere }
+.oc .section-block:last-child { padding-bottom: 4px }
+.oc-policy-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 10px; color: var(--muted); font-size: 12px }
+.oc-policy-summary b { color: #345ca8; background: #eef4ff; padding: 3px 8px; border-radius: 6px }
+.oc-policy { padding: 15px 0; border-block: 1px solid var(--line) }
+.oc-policy .app-buttons { margin-top: 10px }
+.oc-form { margin-bottom: 20px }
+.oc-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 16px }
+.oc-grid .wide { grid-column: 1 / -1 }
+.oc-grid label { min-width: 0 }
+.oc-form details { border-bottom: 1px solid var(--line); padding: 13px 0 }
+.oc-form summary { font-weight: 600; font-size: 14px; cursor: pointer }
+.oc-form summary svg { vertical-align: middle; margin-right: 6px }
+.oc-form .oc-check { display: flex; align-items: center; gap: 8px; cursor: pointer }
+.oc-check input { margin: 0; accent-color: var(--blue); width: 16px; height: 16px }
+.oc-file { display: flex; align-items: end; gap: 5px }
+.oc-file label { flex: 1; min-width: 0 }
+.oc-file .icon { border: 1px solid var(--line) }
+.oc-form input[readonly] { background: #f5f8fc; color: #5a6780 }
+.oc-auth { margin: 18px 0 6px; padding: 15px; background: #f2f7ff; border-radius: 10px }
+.oc-auth .oc-check { margin-top: 12px }
+.oc-target { text-align: right }
+@media (max-width: 650px) { .oc-grid { grid-template-columns: 1fr } }

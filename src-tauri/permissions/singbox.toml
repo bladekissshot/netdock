@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-singbox"
+description = "Manage NetDock's private sing-box instance and select application rules."
+commands.allow = ["singbox", "singbox_app_file"]

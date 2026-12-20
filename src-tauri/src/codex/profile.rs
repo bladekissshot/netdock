@@ -1,0 +1,548 @@
+//! Mode-specific edits to the user's config.toml only. The API backup is
+//! private to CODEX_HOME; neither TOML nor parser diagnostics cross IPC.
+use crate::bindings::check_local_file;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+    ptr::null,
+};
+use toml_edit::{value, DocumentMut};
+use windows_sys::Win32::Storage::FileSystem::{
+    MoveFileExW, ReplaceFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    MOVEFILE_WRITE_THROUGH,
+};
+use zeroize::Zeroizing;
+
+type Bytes = Zeroizing<Vec<u8>>;
+type Result<T> = std::result::Result<T, String>;
+const LIMIT: u64 = 8 * 1024 * 1024;
+const INVALID: &str = "无法解析 Codex 配置，请检查 config.toml";
+const CONFLICT: &str = "Codex 配置或 API 备份已在外部修改，未覆盖，请重新核对";
+const STORAGE: &str = "无法安全写入 Codex 配置，请检查目录权限或文件占用";
+const NO_BACKUP: &str = "缺少可用的公司 API 原始配置，未切换";
+const UNKNOWN: &str = "未识别出可管理的公司 API 或 ChatGPT 配置，未切换";
+const BOM: &[u8] = b"\xef\xbb\xbf";
+
+// These values configure model transport, authentication or the company's
+// model catalog. Projects, desktop settings, tools and workspace policy stay.
+const API_KEYS: &[&str] = &[
+    "model_provider",
+    "model_providers",
+    "forced_login_method",
+    "model",
+    "review_model",
+    "model_catalog_json",
+    "model_context_window",
+    "model_auto_compact_token_limit",
+    "openai_base_url",
+    "chatgpt_base_url",
+    "chatgpt_websocket_base_url",
+    "openai_api_key",
+    "api_key",
+    "base_url",
+    "auth_base_url",
+    "openai_auth_base_url",
+    "api_base_url",
+    "experimental_bearer_token",
+    "profile",
+    "profiles",
+];
+
+pub struct Info {
+    pub mode: String,
+    pub backup: bool,
+    pub provider: String,
+    pub company_host: String,
+    pub company_port: u16,
+    pub revision: String,
+}
+
+pub struct Change {
+    path: PathBuf,
+    before: Bytes,
+    after: Bytes,
+    backup_revision: String,
+}
+
+fn parse(raw: &[u8]) -> Result<DocumentMut> {
+    std::str::from_utf8(raw.strip_prefix(BOM).unwrap_or(raw))
+        .map_err(|_| INVALID)?
+        .parse::<DocumentMut>()
+        .map_err(|_| INVALID.into())
+}
+
+fn read(path: &Path) -> Result<Bytes> {
+    check_local_file(path).map_err(|_| "无法读取本地 Codex 配置，请检查文件位置和权限")?;
+    let mut bytes = Bytes::default();
+    File::open(path)
+        .map_err(|_| INVALID)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| INVALID)?;
+    if bytes.is_empty() || bytes.len() as u64 > LIMIT {
+        return Err(INVALID.into());
+    }
+    Ok(bytes)
+}
+
+fn backup(path: &Path) -> Result<Option<Bytes>> {
+    let dir = path.with_file_name("netdock");
+    match fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => return Err(STORAGE.into()),
+    }
+    let file = dir.join("api.toml");
+    if file.try_exists().map_err(|_| STORAGE)? {
+        read(&file).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn digest(active: &[u8], saved: Option<&Bytes>) -> String {
+    let mut h = Sha256::new();
+    h.update((active.len() as u64).to_le_bytes());
+    h.update(active);
+    if let Some(previous) = saved {
+        h.update(previous.as_slice());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn provider(doc: &DocumentMut) -> Option<&str> {
+    match doc.get("model_provider") {
+        None => Some("openai"),
+        Some(v) => v.as_str().filter(|s| !s.is_empty()),
+    }
+}
+
+fn company(doc: &DocumentMut) -> Option<(String, u16)> {
+    let id = provider(doc)?;
+    if id == "openai"
+        || doc
+            .get("forced_login_method")
+            .is_some_and(|m| m.as_str() != Some("api"))
+    {
+        return None;
+    }
+    let p = doc
+        .get("model_providers")?
+        .as_table_like()?
+        .get(id)?
+        .as_table_like()?;
+    if p.get("requires_openai_auth")
+        .is_some_and(|v| v.as_bool() != Some(false))
+    {
+        return None;
+    }
+    let endpoint = tauri::Url::parse(p.get("base_url")?.as_str()?).ok()?;
+    if endpoint.scheme() != "https"
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+    {
+        return None;
+    }
+    Some((
+        endpoint.host_str()?.trim_matches(['[', ']']).to_owned(),
+        endpoint.port_or_known_default()?,
+    ))
+}
+
+fn subscription(doc: &DocumentMut) -> bool {
+    provider(doc) == Some("openai")
+        && API_KEYS.iter().all(|&k| {
+            matches!(
+                k,
+                "model_provider"
+                    | "model"
+                    | "review_model"
+                    | "model_context_window"
+                    | "model_auto_compact_token_limit"
+            ) || !doc.contains_key(k)
+        })
+}
+
+fn info(raw: &[u8], saved: Option<&Bytes>) -> Result<Info> {
+    let doc = parse(raw)?;
+    let prev = saved.and_then(|b| parse(b).ok()).and_then(|d| company(&d));
+    let current = company(&doc);
+    let mode = if current.is_some() {
+        "api"
+    } else if subscription(&doc) {
+        "subscription"
+    } else {
+        "unknown"
+    };
+    let has_api = prev.is_some();
+    let (company_host, company_port) = current.or(prev).unwrap_or_default();
+    Ok(Info {
+        mode: mode.to_owned(),
+        provider: provider(&doc).unwrap_or_default().to_owned(),
+        company_host,
+        company_port,
+        backup: has_api,
+        revision: digest(raw, saved),
+    })
+}
+
+pub fn inspect(home: &Path) -> Result<Info> {
+    let path = home.join("config.toml");
+    info(&read(&path)?, backup(&path)?.as_ref())
+}
+
+fn render(doc: &DocumentMut, style: &[u8]) -> Result<Bytes> {
+    let text = Zeroizing::new(doc.to_string());
+    let mut out = Bytes::default();
+    if style.starts_with(BOM) {
+        out.extend_from_slice(BOM);
+    }
+    if style.windows(2).any(|s| s == b"\r\n") {
+        out.extend_from_slice(
+            Zeroizing::new(text.replace("\r\n", "\n").replace('\n', "\r\n")).as_bytes(),
+        );
+    } else {
+        out.extend_from_slice(text.as_bytes())
+    }
+    parse(&out)?;
+    Ok(out)
+}
+
+fn for_subscription(api: &[u8]) -> Result<Bytes> {
+    let mut doc = parse(api)?;
+    company(&doc).ok_or(UNKNOWN)?;
+    for &key in API_KEYS {
+        doc.remove(key);
+    }
+    doc["model_provider"] = value("openai");
+    render(&doc, api)
+}
+
+// Use the original bytes whenever possible. If the desktop changed unrelated
+// settings meanwhile, keep the live common tables (including any deletions).
+fn with_common(target: &[u8], live: &[u8], baseline: &[u8]) -> Result<Bytes> {
+    if live == baseline {
+        return Ok(Zeroizing::new(target.to_owned()));
+    }
+    let target_doc = parse(target)?;
+    let mut doc = parse(live)?;
+    for &key in API_KEYS {
+        doc.remove(key);
+        if let Some((k, v)) = target_doc.as_table().get_key_value(key) {
+            doc.as_table_mut().insert_formatted(k, v.clone());
+        }
+    }
+    render(&doc, live)
+}
+
+fn managed(raw: &[u8]) -> Result<Bytes> {
+    let mut doc = parse(raw)?;
+    doc.as_table_mut().retain(|k, _| API_KEYS.contains(&k));
+    doc.set_trailing("");
+    Ok(Zeroizing::new(doc.to_string().into_bytes()))
+}
+
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+// Never truncate the live file. ReplaceFileW also carries its Windows ACL to
+// the replacement. Verify the old bytes immediately before swapping.
+fn replace(path: &Path, expected: Option<&Bytes>, bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() || bytes.len() as u64 > LIMIT {
+        return Err(STORAGE.into());
+    }
+    let dir = path.parent().ok_or(STORAGE)?;
+    let tmp = dir.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut fd = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|_| STORAGE)?;
+    let result = (|| -> Result<()> {
+        fd.write_all(bytes)
+            .and_then(|_| fd.sync_all())
+            .map_err(|_| STORAGE)?;
+        drop(fd);
+        let to = wide(path);
+        let from = wide(&tmp);
+        if let Some(old) = expected {
+            // Hold an open handle across the CAS check to exclude in-place
+            // writers. Windows needs delete sharing for ReplaceFileW.
+            let _guard = File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .open(path)
+                .map_err(|_| CONFLICT)?;
+            if read(path)?.as_slice() != old.as_slice() {
+                return Err(CONFLICT.into());
+            }
+            // Both path buffers are local, NUL terminated, and valid for this call.
+            if unsafe { ReplaceFileW(to.as_ptr(), from.as_ptr(), null(), 0, null(), null()) } == 0 {
+                return Err(STORAGE.into());
+            }
+        } else {
+            // A new backup must not overwrite a file that appeared mid-switch.
+            // No MOVEFILE_REPLACE_EXISTING. The buffers remain valid until return.
+            if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+                return Err(STORAGE.into());
+            }
+        }
+        if read(path)?.as_slice() != bytes {
+            return Err(CONFLICT.into());
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&tmp);
+    result
+}
+
+pub fn switch(home: &Path, expected: &str, to_subscription: bool) -> Result<Change> {
+    let path = home.join("config.toml");
+    let before = read(&path)?;
+    let mut saved = backup(&path)?;
+    let current = info(&before, saved.as_ref())?;
+    if current.revision != expected {
+        return Err(CONFLICT.into());
+    }
+    let after = match (current.mode.as_str(), to_subscription) {
+        ("api", true) => {
+            if saved.is_some() && !current.backup {
+                return Err("已有 netdock/api.toml 不是可用的公司 API 配置，请先核对该文件".into());
+            }
+            let next = for_subscription(&before)?;
+            let directory = home.join("netdock");
+            if !directory.exists() {
+                fs::create_dir(&directory).map_err(|_| STORAGE)?;
+            }
+            if backup(&path)? != saved {
+                return Err(CONFLICT.into());
+            }
+            replace(&directory.join("api.toml"), saved.as_ref(), &before)?;
+            saved = Some(before.clone());
+            next
+        }
+        ("subscription", false) => {
+            let original = saved.as_ref().filter(|_| current.backup).ok_or(NO_BACKUP)?;
+            with_common(original, &before, &for_subscription(original)?)?
+        }
+        ("api", false) | ("subscription", true) => before.clone(),
+        _ => return Err(UNKNOWN.into()),
+    };
+    if backup(&path)? != saved {
+        return Err(CONFLICT.into());
+    }
+    if before != after {
+        replace(&path, Some(&before), &after)?;
+    }
+    Ok(Change {
+        path,
+        before,
+        after,
+        backup_revision: digest(&[], saved.as_ref()),
+    })
+}
+
+impl Change {
+    fn checked(&self) -> Result<Bytes> {
+        let live = read(&self.path)?;
+        if digest(&[], backup(&self.path)?.as_ref()) != self.backup_revision
+            || managed(&live)? != managed(&self.after)?
+        {
+            return Err(CONFLICT.into());
+        }
+        Ok(live)
+    }
+    pub fn rollback(self) -> Result<()> {
+        let live = self.checked()?;
+        if self.before == self.after {
+            return Ok(());
+        }
+        let previous = with_common(&self.before, &live, &self.after)?;
+        replace(&self.path, Some(&live), &previous)
+    }
+    pub fn commit(self) -> Result<()> {
+        self.checked().map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const API: &str = r#"# company profile
+model_provider = "testing"
+model = "mock"
+model_catalog_json = "/tmp/mock.json"
+forced_login_method = "api"
+model_context_window = 99001
+model_auto_compact_token_limit = 90000
+model_reasoning_effort = "medium"
+openai_base_url = "https://not-a-subscription.invalid"
+[model_providers.testing]
+name = "API"
+base_url = "https://test.invalid:8443/v1"
+wire_api = "responses"
+experimental_bearer_token = "DUMMY"
+[projects.one]
+trust_level = "trusted"
+[desktop]
+pinned = true
+"#;
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new(api: &[u8]) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("netdock-codex-test-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("config.toml"), api).unwrap();
+            Self(root)
+        }
+        fn change(&self, sub: bool) -> Change {
+            switch(&self.0, &inspect(&self.0).unwrap().revision, sub).unwrap()
+        }
+        fn config(&self) -> PathBuf {
+            self.0.join("config.toml")
+        }
+        fn saved(&self) -> PathBuf {
+            self.0.join("netdock/api.toml")
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn api_roundtrip_handles_bom_and_crlf_and_keeps_unrelated_preferences() {
+        let bytes = [BOM, API.replace('\n', "\r\n").as_bytes()].concat();
+        let f = Fixture::new(&bytes);
+        let original = inspect(&f.0).unwrap();
+        assert_eq!(original.mode, "api");
+        assert_eq!(original.provider, "testing");
+        assert_eq!(original.company_host, "test.invalid");
+        assert_eq!(original.company_port, 8443);
+        assert!(!original.backup);
+        f.change(true).commit().unwrap();
+        let current = inspect(&f.0).unwrap();
+        assert_eq!(current.mode, "subscription");
+        assert_eq!(current.provider, "openai");
+        assert!(current.backup);
+        assert_eq!(current.company_host, "test.invalid");
+        let raw = read(&f.config()).unwrap();
+        assert!(raw.starts_with(BOM));
+        assert!(!String::from_utf8_lossy(&raw).contains("DUMMY"));
+        let doc = parse(&raw).unwrap();
+        for k in API_KEYS.iter().copied().filter(|k| *k != "model_provider") {
+            assert!(!doc.contains_key(k));
+        }
+        assert_eq!(doc["model_reasoning_effort"].as_str(), Some("medium"));
+        assert_eq!(
+            doc["projects"]["one"]["trust_level"].as_str(),
+            Some("trusted")
+        );
+        assert_eq!(fs::read(f.saved()).unwrap(), bytes);
+        f.change(true).commit().unwrap();
+        f.change(false).commit().unwrap();
+        assert_eq!(fs::read(f.config()).unwrap(), bytes);
+        f.change(true).rollback().unwrap();
+        assert_eq!(fs::read(f.config()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn desktop_edits_survive_commit_and_rollback() {
+        let f = Fixture::new(API.as_bytes());
+        let change = f.change(true);
+        let mut prefs = parse(&read(&f.config()).unwrap()).unwrap();
+        prefs.remove("projects");
+        prefs["desktop"]["pinned"] = value(false);
+        prefs["plugins"]["mock"]["enabled"] = value(true);
+        fs::write(f.config(), prefs.to_string()).unwrap();
+        change.commit().unwrap();
+        let back = f.change(false);
+        let mut api = parse(&read(&f.config()).unwrap()).unwrap();
+        assert!(!api.contains_key("projects"));
+        assert_eq!(api["desktop"]["pinned"].as_bool(), Some(false));
+        assert_eq!(api["model_provider"].as_str(), Some("testing"));
+        assert_eq!(api["plugins"]["mock"]["enabled"].as_bool(), Some(true));
+        api["desktop"]["mode"] = value("test");
+        fs::write(f.config(), api.to_string()).unwrap();
+        back.rollback().unwrap();
+        let final_doc = parse(&read(&f.config()).unwrap()).unwrap();
+        assert!(subscription(&final_doc));
+        assert_eq!(final_doc["desktop"]["mode"].as_str(), Some("test"));
+    }
+
+    #[test]
+    fn stale_revision_or_external_provider_change_blocks_replacement() {
+        let f = Fixture::new(API.as_bytes());
+        let rev = inspect(&f.0).unwrap().revision;
+        fs::write(f.config(), format!("{API}\n# external change\n")).unwrap();
+        assert!(switch(&f.0, &rev, true).is_err());
+        assert!(!f.saved().exists());
+        let change = f.change(true);
+        fs::write(f.config(), "model_provider = 'unknown'\n").unwrap();
+        assert!(change.rollback().is_err());
+        assert_eq!(inspect(&f.0).unwrap().mode, "unknown");
+        assert_eq!(
+            fs::read_to_string(f.config()).unwrap(),
+            "model_provider = 'unknown'\n"
+        );
+    }
+
+    #[test]
+    fn an_open_writer_or_invalid_backup_never_loses_the_current_api_profile() {
+        let f = Fixture::new(API.as_bytes());
+        let rev = inspect(&f.0).unwrap().revision;
+        let writer = File::options().append(true).open(f.config()).unwrap();
+        assert!(switch(&f.0, &rev, true).is_err());
+        drop(writer);
+        assert_eq!(fs::read_to_string(f.config()).unwrap(), API);
+        assert_eq!(fs::read_to_string(f.saved()).unwrap(), API);
+        fs::write(f.saved(), "# another file").unwrap();
+        let rev = inspect(&f.0).unwrap().revision;
+        assert!(switch(&f.0, &rev, true).is_err());
+        assert_eq!(fs::read_to_string(f.config()).unwrap(), API);
+        assert_eq!(fs::read_to_string(f.saved()).unwrap(), "# another file");
+    }
+
+    #[test]
+    fn requires_api_backup_and_rejects_invalid_or_mixed_profiles() {
+        let f = Fixture::new(b"model_provider = 'openai'\n");
+        let info = inspect(&f.0).unwrap();
+        assert!(switch(&f.0, &info.revision, false).is_err());
+        fs::write(
+            f.config(),
+            "model_provider = 'openai'\nforced_login_method = 'api'\n",
+        )
+        .unwrap();
+        assert_eq!(inspect(&f.0).unwrap().mode, "unknown");
+        fs::write(f.config(), "model_provider = 'DUMMY").unwrap();
+        assert!(matches!(inspect(&f.0),Err(e) if !e.contains("DUMMY")));
+    }
+
+    #[test]
+    #[ignore = "read only the configured API TOML and simulate transitions in memory"]
+    fn local_read_only_preview() -> Result<()> {
+        let root = std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("USERPROFILE").map(|v| PathBuf::from(v).join(".codex")))
+            .ok_or(INVALID)?;
+        let path = root.join("config.toml");
+        let api = read(&path)?;
+        let candidate = for_subscription(&api)?;
+        if !subscription(&parse(&candidate)?)
+            || with_common(&api, &candidate, &for_subscription(&api)?)? != api
+            || read(&path)? != api
+        {
+            return Err(CONFLICT.into());
+        }
+        Ok(())
+    }
+}

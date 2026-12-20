@@ -1,4 +1,0 @@
-[[permission]]
-identifier = "allow-application-binding"
-description = "Bind a user-selected managed executable and read its version."
-commands.allow = ["application_binding"]

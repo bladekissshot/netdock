@@ -21,8 +21,8 @@
       }
     ],
     "security": {
-      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost https://api.github.com/repos/openai/codex/releases/latest https://api.github.com/repos/anthropics/claude-code/releases/latest https://api.github.com/repos/2dust/v2rayN/releases/latest; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-      "devCsp": "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws://localhost:1420 ipc: http://ipc.localhost https://api.github.com/repos/openai/codex/releases/latest https://api.github.com/repos/anthropics/claude-code/releases/latest https://api.github.com/repos/2dust/v2rayN/releases/latest; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src https://gitlab.com/api/v4/projects/openconnect%2Fopenconnect/releases/permalink/latest ipc: http://ipc.localhost https://api.github.com/repos/openai/codex/releases/latest https://api.github.com/repos/anthropics/claude-code/releases/latest; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "devCsp": "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws://localhost:1420 https://gitlab.com/api/v4/projects/openconnect%2Fopenconnect/releases/permalink/latest ipc: http://ipc.localhost https://api.github.com/repos/openai/codex/releases/latest https://api.github.com/repos/anthropics/claude-code/releases/latest; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
       "capabilities": ["main"]
     }
   },

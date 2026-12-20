@@ -14,7 +14,7 @@
 * { box-sizing: border-box }
 body, h1, h2, h3, p { margin: 0 }
 button, select { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer }
-button, .row, .panel-head, .brand, footer, header, .tools, .speeds, .mode, .preview, .legend, h3, .actions, .note { display: flex; align-items: center }
+button, .row, .panel-head, .brand, footer, header, .tools, .speeds, .mode, h3, .note { display: flex; align-items: center }
 button { gap: 8px; border-radius: 8px; transition: background .15s, border-color .15s, color .15s }
 button:disabled { opacity: .5; cursor: not-allowed }
 button:focus-visible, select:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px }
@@ -54,21 +54,15 @@ header { justify-content: space-between; padding-top: 8px; min-height: 74px }
 .link { gap: 2px; color: var(--blue); font-size: 13px }
 .link:hover { color: #134ad2 }
 .mark, .icon { display: grid; place-items: center; width: 36px; height: 36px; flex-shrink: 0; border-radius: 10px }
-.proxy, .speed-label svg { color: #3269ed; background: #eaf1ff }
+.proxy, .singbox, .speed-label svg { color: #3269ed; background: #eaf1ff }
 .vpn { color: #068d7b; background: #dcf8f1 }
-.rules { color: #7c58dd; background: #f1edff }
 .game { color: #537594; background: #eaf1f7 }
 .claude { color: #d4643a; background: #fff0e8 }
 .anti { color: #2755c6; background: #e7efff }
 .codex { color: #fff; background: #203047 }
-.browser { color: #0e9185; background: #e4f6f0 }
-.status { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; white-space: nowrap; color: #78869b }
-.status::before, .lane i { background: #adbacb; width: 7px; height: 7px; border-radius: 50%; content: '' }
-.status.on { color: #078563 }
-.status.on::before, .lane i.ready { background: var(--green) }
-.service-panel { padding-bottom: 11px }
-.service-panel .panel-head { margin-bottom: 6px }
-.service-panel .row { min-height: 62px }
+.browser-notice { max-width: 600px; margin: 10vh auto; text-align: center }
+.browser-notice .brand { justify-content: center }
+.browser-notice p { margin: 14px 0 24px; font-size: 14px }
 .traffic { display: flex; flex-direction: column; min-height: 312px; padding-bottom: 21px }
 .picker { position: relative }
 .picker svg { position: absolute; right: 10px; top: 9px; pointer-events: none; color: var(--muted) }
@@ -91,29 +85,6 @@ header { justify-content: space-between; padding-top: 8px; min-height: 74px }
 .axis-unit { position: absolute; top: -31px; font-size: 10px }
 .tooltip { position: absolute; top: -12px; background: #162640eb; color: white; padding: 9px 13px; border-radius: 9px; line-height: 1.8; font-size: 12px; pointer-events: none; white-space: nowrap }
 .empty { flex: 1; padding: 24px; display: grid; place-content: center; justify-items: center; gap: 12px; color: var(--muted) }
-.topology { padding-bottom: 0; overflow: hidden }
-.topology .panel-head { margin-bottom: 14px }
-.legend { gap: 18px; color: var(--muted); font-size: 12px }
-.legend span::before { content: ''; display: inline-block; vertical-align: middle; width: 19px; border-top: 2px solid var(--blue); margin-right: 6px }
-.legend span:nth-child(2)::before { border-top: 2px dashed #829acc }
-.legend span:nth-child(3)::before { border-top: 2px dashed #eaa045 }
-.diagram { display: grid; grid-template-columns: minmax(159px, 1fr) .88fr minmax(168px, 1fr) .88fr minmax(157px,1fr); margin: 0 calc(-1 * var(--pad)); padding: 51px 6% 20px; border-top: 1px solid #eff3f9; background: radial-gradient(#e2e8f2 .9px, transparent .95px) 0 0/14px 14px, #fbfcff }
-.lane { display: flex; position: relative; flex-direction: column; justify-content: space-around; height: clamp(231px, 28vh, 330px) }
-.lane h3 { position: absolute; top: -31px; width: 100%; justify-content: center; font-size: 12px; font-weight: 500; color: var(--muted); gap: 6px }
-.lane h3 svg { width: 14px; height: 14px }
-.lane button { height: 45px; font-size: 13px; gap: 10px; padding: 0 12px; font-weight: 560; background: white; border: 1px solid #dce4ef; box-shadow: 0 2px 4px #28385806; border-radius: 10px }
-.lane button:hover { border-color: #7d9fff; background: #f7faff }
-.lane .mark { width: 27px; height: 27px; border-radius: 7px }
-.lane .mark svg { width: 16px }
-.lane .end, .lane small, .lane i { margin-left: auto }
-.lane:last-child button > svg { color: #657f9f; margin-left: 3px }
-.lane small { font-size: 11px; font-weight: normal }
-.diagram > svg { width: 100%; height: 100%; min-height: 0; align-self: center; overflow: visible }
-.diagram > svg path { fill: none; stroke-width: 1.8; transition: opacity .15s }
-.observed { stroke: #4885fc }
-.expected, .waiting { stroke: #8da4d0; stroke-dasharray: 5 4 }
-.waiting { stroke: #eaa045 }
-.dim { stroke: #dce3ed }
 .adapters [aria-pressed=true] b { color: var(--blue) }
 .adapter-list small span { display: inline-block; min-width: 93px }
 .live .adapter-list { height: 223px; overflow-y: auto; margin: 0 -6px 9px; padding: 0 6px; scrollbar-width: thin }
@@ -122,9 +93,7 @@ header { justify-content: space-between; padding-top: 8px; min-height: 74px }
 .live .adapter-list small span { display: block; min-width: 0; white-space: nowrap }
 .live .panel-head { margin-bottom: 6px }
 .live .adapters .link { margin: 0 auto }
-.preview, .note { gap: 14px }
 .note { margin: 14px 0 5px; gap: 8px }
-.preview small { margin-top: 5px }
 .events .row { min-height: 49px; justify-content: flex-start }
 .events time { padding-right: 12px }
 .primary, .secondary { padding: 9px 15px; font-size: 13px; font-weight: 500; border: 1px solid transparent }
@@ -132,30 +101,14 @@ header { justify-content: space-between; padding-top: 8px; min-height: 74px }
 .primary:hover { background: #215af1 }
 .secondary { border-color: #dbe3ee; background: white }
 .secondary:hover { color: var(--blue); border-color: var(--blue) }
-.segmented { display: flex; padding: 3px; border: 1px solid #e5ebf5; border-radius: 9px; background: #edf1f8 }
-.segmented button { padding: 6px 14px; font-size: 13px; color: var(--muted); border-radius: 6px }
-.segmented button[aria-pressed=true] { background: white; color: var(--blue); box-shadow: 0 1px 4px #1b326318 }
-.scenes { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--gap) }
-.scenes button { padding-block: 26px; font-weight: 600; gap: 12px }
-.scenes button:hover, .scenes button[aria-pressed=true] { border-color: #7f9fff; color: var(--blue) }
-.scenes svg:last-child { margin-left: auto }
-dialog { border: 0; border-radius: 18px; box-shadow: 0 18px 64px #10204129; padding: 0; width: min(430px, 96vw); color: inherit }
-dialog::backdrop { background: #1123444d; backdrop-filter: blur(3px) }
-.dialog-content { padding: 22px 25px 25px }
-.dialog-content h2 { flex: 1 }
-.dialog-content .row { min-height: 45px; font-size: 13px }
-.credentials { margin: 20px 0 0; border-radius: 12px; background: #f5f7fc; padding: 15px }
-.credentials h3 { font-size: 14px; gap: 7px }
 .switch { border-radius: 15px; background: #c1ccdd; padding: 3px; width: 34px }
 .switch::after { content: ''; background: white; display: block; height: 14px; width: 14px; border-radius: 50%; transition: transform .15s }
 [aria-checked=true] .switch { background: var(--blue) }
 [aria-checked=true] .switch::after { transform: translateX(14px) }
-.actions { margin-top: 24px; justify-content: flex-end; gap: 12px }
 @media (min-width: 1750px) { main { margin-inline: max(var(--rail), calc((100vw + var(--rail) - 1540px) / 2)) auto } }
 @media (max-width: 1150px) {
   .shell { --rail: 176px; --pad: 18px; --gap: 16px }
   aside { padding: 0 12px }
-  .diagram { padding-inline: 4% }
   .first-row { grid-template-columns: minmax(0, 1.5fr) minmax(282px, 1fr) }
   .row { gap: 9px }
 }
@@ -170,16 +123,11 @@ dialog::backdrop { background: #1123444d; backdrop-filter: blur(3px) }
 }
 @media (max-width: 750px) {
   .first-row { grid-template-columns: 1fr }
-  .diagram { overflow-x: auto; grid-template-columns: 154px minmax(45px,1fr) 161px minmax(45px,1fr) 150px }
   .sampling { display: none }
   .speeds { gap: 24px }
   .speeds strong { font-size: 23px }
-  .legend { gap: 8px; font-size: 10px }
-  .legend span::before { width: 10px; margin-right: 3px }
   .shell { --pad: 14px; --gap: 12px }
   main { padding-inline: 12px }
-  .scenes button { flex-wrap: wrap; gap: 4px; padding: 16px 8px }
-  .segmented button { padding-inline: 7px }
-  .row, .preview { flex-wrap: wrap; padding-block: 8px }
+  .row { flex-wrap: wrap; padding-block: 8px }
   h1 { font-size: 21px }
 }

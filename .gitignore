@@ -54,11 +54,29 @@ secrets.*
 
 # Local runtime data, client profiles, exports and diagnostics
 .netdock/
+profile.json
+plan.json
+startup.json
+system-proxy.restore.json
+guiConfigs/
+binConfigs/
+guiNConfig.json
+*.srs
+*.mmdb
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+oc-run.pending
+.codex/config.toml
+**/netdock/api.toml
+/api.toml
+/config.toml
+**/backups/
 app-bindings/
 *.path
 /profiles/
 /exports/
-/backups/
 /screenshots/
 *.ovpn
 *.ppx
@@ -71,6 +89,14 @@ app-bindings/
 *.tmp
 *.dmp
 *.pcap*
+
+# Machine-specific routing inventories and local verification reports
+/docs/codex-mock-network.md
+/docs/codex-one-click.md
+/docs/codex-switch-readiness.md
+/docs/netdock-proxy-plan.md
+/docs/netdock-routing.svg
+/docs/proxy-management-research.md
 
 # Local collaboration and editor state
 /sub_agent/

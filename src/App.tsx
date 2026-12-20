@@ -1,21 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
-import { Activity, ArrowRight, Boxes, Check, ChevronRight, Cpu, History, LayoutGrid, Layers, LockKeyhole, Monitor, Settings2, Sparkles, Wifi } from 'lucide-react'
-import { clients, clock, isManaged, managed, nativeChoice, scenes, services, type Routes, type Running, type Service } from './model'
-import { initialConfigs, ready, transition } from './managed'
+import { Activity, Boxes, Check, ChevronRight, History, LayoutGrid, LockKeyhole, Monitor, Settings2, Wifi } from 'lucide-react'
+import { clock } from './model'
+import { phases, policies } from './readiness'
+import { LogCenter, useDiagnostics } from './LogCenter'
 import { ApplicationCenter } from './ApplicationCenter'
+import { boxSummary, type BoxSummary } from './singbox'
 import { desktop, rate, useNetwork } from './network'
 import icon from './app-icon.svg'
 import Traffic from './Traffic'
-import { Topology } from './Topology'
-import { Profiles, Scenes, ServiceDialog, ServiceList } from './Workspace'
 
 const pages = {
   overview: { name: '网络总览', icon: LayoutGrid },
   network: { name: '网络监控', icon: Activity },
   apps: { name: '应用中心', icon: Boxes },
-  ai: { name: 'AI 配置', icon: Cpu },
-  scenes: { name: '场景与规则', icon: Layers },
-  events: { name: '事件记录', icon: History },
+  events: { name: '诊断日志', icon: History },
   settings: { name: '设置', icon: Settings2 },
 }
 type Page = keyof typeof pages
@@ -25,45 +23,66 @@ function Brand() {
   return <div className="brand"><img src={icon} alt=""/>NetDock</div>
 }
 
-export default function App() {
-  const [demo, setDemo] = useState(!desktop)
-  return <Dashboard key={String(demo)} demo={demo} toggleMode={() => setDemo(!demo)}/>
+function ProxyStatus({ open }: { open: () => void }) {
+  const [summary, setSummary] = useState<BoxSummary | null>(null)
+  useEffect(() => {
+    let closed = false
+    let timer: number
+    async function update() {
+      if (closed) return
+      let next: BoxSummary | null = null
+      if (!document.hidden) {
+        try { next = await boxSummary() } catch { /* no stale success on IPC errors */ }
+        if (closed) return
+        setSummary(next)
+      }
+      timer = window.setTimeout(update, next?.starting || (next?.running && !next.google) ? 1000 : 5000)
+    }
+    void update()
+    return () => { closed = true; window.clearTimeout(timer) }
+  }, [])
+  if (!summary || !(summary.running || summary.starting || summary.startupError)) return null
+  const sample = summary.google
+  const label = summary.startupError ? '自动连接未完成' : summary.starting ? '正在连接' :
+    !sample ? '正在检测' : sample.httpsMs === null ? '代理未确认' : '代理可达'
+  return <button className="mode" onClick={open} title={sample
+    ? 'www.google.com · ' + clock(sample.at) + ' · Ping ' + (sample.ping ? '成功' : '未响应')
+    : '查看 sing-box 设置'}><Activity size={14}/>sing-box · {label}</button>
 }
 
-function Dashboard({ demo, toggleMode }: { demo: boolean; toggleMode: () => void }) {
+export default function App() {
+  if (!desktop) return <main className="browser-notice"><section className="panel">
+    <Brand/><h1>请打开桌面应用</h1>
+    <p>网络监控和 OpenConnect 需要本机系统服务。请双击项目根目录的 netdock.exe。</p>
+  </section></main>
+  return <Dashboard/>
+}
+
+function Dashboard() {
   const [page, setPage] = useState<Page>('overview')
-  const [service, open] = useState<Service | null>(null)
-  const [running, setRunning] = useState<Running>({ ...scenes.work, game: false })
-  const [configs, setConfigs] = useState(initialConfigs)
-  const available = (id: Service) => isManaged(id) && ready(configs[id])
-  const locked = managed.filter(id => !available(id))
-  const [routes, setRoutes] = useState<Routes>({ codex: 'vpn', claude: 'proxy' })
-  const [login, setLogin] = useState({ saved: false, automatic: false })
-  const [events, setEvents] = useState(() => [{ time: Date.now(), message: demo ? '演示环境已就绪' : '已启动本机网络监控' }])
+  const [openSingBox, setOpenSingBox] = useState(false)
+  const diagnostics = useDiagnostics()
+  const { entries: events, record, session, phase, policy, reachability } = diagnostics
   const [nic, select] = useState('')
-  const network = useNetwork(demo)
-  const interfaces = demo && !running.vpn ? network.interfaces.filter(n => n.id !== 'tunnel') : network.interfaces
+  const network = useNetwork()
+  const { interfaces } = network
   const selected = interfaces.find(n => n.id === nic)
     ?? interfaces.find(n => /^(以太网|无线网络)/.test(n.name))
     ?? interfaces.find(n => !n.name.includes('回环')) ?? interfaces[0]
   const latest = network.history.at(-1)
   const lastState = useRef('')
   const state = network.warning || (latest ? interfaces.map(n => n.name).join('、') || '未发现网络接口' : '')
-  function record(message: string) {
-    const entry = { message, time: Date.now() }
-    setEvents(old => [entry, ...old].slice(0, 100))
-  }
   useEffect(() => {
-    if (!demo && state && state !== lastState.current) {
+    if (state && state !== lastState.current) {
       lastState.current = state
-      record(`接口状态：${state}`)
+      record(`接口状态：${state}`, network.warning ? 'warn' : 'info')
     }
-  }, [demo, state])
+  }, [state])
   function go(next: Page) {
+    setOpenSingBox(false)
     setPage(next)
     window.scrollTo(0, 0)
   }
-  const list = <ServiceList running={running} open={open} more={page === 'overview' ? () => go('apps') : undefined}/>
   const traffic = <Traffic {...network} interfaces={interfaces} selected={selected} select={select}/>
   const adapters = <section className="panel adapters">
     <div className="panel-head"><h2>网络接口</h2><small>{interfaces.length} 个接口</small></div>
@@ -75,13 +94,9 @@ function Dashboard({ demo, toggleMode }: { demo: boolean; toggleMode: () => void
       : <p className="note">速率按接口分别统计，不合并物理网卡和隧道流量。</p>}
   </section>
   const timeline = <section className="panel events"><div className="panel-head"><h2>最近事件</h2>
-    {page === 'events' ? <button className="link" onClick={() => setEvents([])}>清空记录</button> : <button className="link" onClick={() => go('events')}>查看全部<ChevronRight size={15}/></button>}
-  </div>{events.slice(0, page === 'events' ? 100 : 4).map((event, i) => <div className="row" key={i}><time>{clock(event.time)}</time>{event.message}</div>)}
+    <button className="link" onClick={() => go('events')}>诊断日志<ChevronRight size={15}/></button>
+  </div>{events.slice(0, 4).map((event, i) => <div className="row" key={i}><time>{clock(event.time)}</time><span className={`tag ${event.level}`}>{event.source}</span>{event.message}</div>)}
     {!events.length && <p>暂无事件</p>}</section>
-  const preview = <section className="panel preview"><span className="mark proxy"><Sparkles size={20}/></span>
-    <div className="grow"><b>预览配置同步与连接拓扑</b><small>本机安装绑定请前往应用中心。切换到演示模式，体验原生编辑、回读验证和场景切换。</small></div>
-    <button className="secondary" onClick={toggleMode}>进入演示 <ArrowRight size={15}/></button>
-  </section>
   return <div className="shell">
     <aside>
       <Brand/>
@@ -94,55 +109,30 @@ function Dashboard({ demo, toggleMode }: { demo: boolean; toggleMode: () => void
     <main>
       <header><h1>{pages[page].name}</h1>
         <div className="tools">
+          {page === 'overview' && <ProxyStatus open={() => {go('apps'); setOpenSingBox(true)}}/>}
           <span className="sampling">{network.warning ? '等待采样' : latest ? `更新于 ${clock(latest.sampledAt)}` : '等待更新'}</span>
-          {desktop ? <div className="segmented"><button aria-pressed={!demo} onClick={() => demo && toggleMode()}>本机</button><button aria-pressed={demo} onClick={() => !demo && toggleMode()}>演示</button></div>
-            : <span className="mode" title="全部为模拟数据，不会改变实际网络"><Monitor size={15}/>演示模式</span>}
+          <span className="mode"><Monitor size={15}/>本机</span>
         </div>
       </header>
-      {page === 'overview' && (demo ? <><div className="first-row">{traffic}{list}</div><Topology running={running} routes={routes} open={open}/></> : <><div className="first-row live">{traffic}{adapters}</div>{preview}{timeline}</>)}
-      {page === 'network' && <>{traffic}{adapters}{demo && <Topology running={running} routes={routes} open={open}/>}</>}
-      {page === 'events' && timeline}
+      {phase === 'stopping' && <div className="oc-setup" role="status">正在停止受管连接，等待客户端清理。请取消尚未处理的认证弹窗。</div>}
+      {phase === 'stopFailed' && <div className="oc-setup" role="alert">清理尚未完成，NetDock 已保留在托盘。请取消验证弹窗、查看诊断日志，再重试断开或退出。</div>}
+      {page === 'overview' && <>
+        <div className="first-row live">{traffic}{adapters}</div>
+        {timeline}
+      </>}
+      {page === 'network' && <>{traffic}{adapters}</>}
+      {page === 'apps' && <ApplicationCenter openSingBox={openSingBox} record={record} phase={phase} reachability={reachability} session={session} logs={() => go('events')}/>}
+      {page === 'events' && <LogCenter {...diagnostics}/>}
       {page === 'settings' && <section className="panel"><div className="panel-head"><h2>运行与隐私</h2></div>
-        <div className="row">运行环境<b>{desktop ? 'Tauri 桌面端' : '浏览器预览'}</b></div>
-        <div className="row">数据来源<b>{demo ? '模拟数据' : '本机接口与安装绑定'}</b></div>
+        <div className="row">关闭窗口<b>隐藏到托盘，继续管理连接</b></div>
+        <div className="row">从托盘退出<b>先停止托管代理和 VPN，不影响外部实例</b></div>
+        <div className="row">OpenConnect 运行策略<b>{policies[policy]} · {phases[phase]}</b></div>
+        <div className="row">数据来源<b>本机接口与托管服务</b></div>
         <div className="row">采样周期<b>2 秒</b></div>
-        <div className="row">事件保留<b>当前模式内最近 100 条</b></div>
-        {demo && <button className="row" onClick={() => open('vpn')}>OpenConnect 凭据与自动登录（演示）<ChevronRight size={16}/></button>}
-        <p className="note">切换模式或退出时清空记录和演示设置。不采集通信内容，不保存真实凭据。</p>
+        <div className="row">诊断日志<b>CLI 512 行 · 应用 200 条 · 后台 128 条</b></div>
+        <button className="row" onClick={() => go('apps')}>OpenConnect 连接方案与凭据<ChevronRight size={16}/></button>
+        <p className="note">日志仅保留在内存中，可手动清空。关闭窗口不会停止托管。彻底退出时会先断开托管连接；若未确认清理完成，程序继续驻留。连接方案和授权的凭据保存在 Windows 凭据管理器，可在应用中心删除。</p>
       </section>}
-      {!demo && ['ai', 'scenes'].includes(page) && preview}
-      {page === 'apps' && <ApplicationCenter demo={demo} configs={configs} running={running} open={open} record={record}
-        profiles={() => go('ai')} change={(id, event) => {
-          const next = transition(configs[id], event)
-          if (next === configs[id]) return
-          setConfigs({ ...configs, [id]: next })
-          const origin = configs[id].session?.source === 'native' ? '原生编辑已回写' : '配置已提交'
-          if (next.blocked || event.type === 'commit' || event.type === 'restore') {
-            const message = next.blocked ? '验证失败，已冻结' : event.type === 'restore' ? '已恢复并复核' : origin
-            record(`${services[id].name} · ${message} · r${next.committed.revision}`)
-          }
-        }}/>}
-      {demo && page === 'ai' && <Profiles running={running} available={available} routes={routes} open={open} change={(key, route) => {
-        if (routes[key] === route || !available(route) || !available(routes[key]) || !running[route]) return
-        setRoutes({ ...routes, [key]: route })
-        record(`${clients[key]} 选择了${nativeChoice[route]}`)
-      }}/>}
-      {demo && page === 'scenes' && <Scenes running={running} locked={locked} apply={key => {
-        if (locked.length) return
-        setRunning({ ...scenes[key], game: running.game })
-        record(`已应用${scenes[key].name}场景`)
-      }}/>}
-      {service && <ServiceDialog id={service} enabled={available(service)} close={() => open(null)} running={running} routes={routes} login={login}
-        updateLogin={value => {
-          if (!available(service)) return
-          setLogin(value)
-          record(`OpenConnect · ${!value.saved ? '已撤销凭据授权' : value.automatic ? '已开启自动登录' : '仅允许保存凭据'}`)
-        }} switchService={() => {
-          if (!available(service)) return
-          setRunning({ ...running, [service]: !running[service] })
-          record(`${services[service].name} ${running[service] ? '已停止' : '已启动'}`)
-          open(null)
-        }}/>}
     </main>
   </div>
 }

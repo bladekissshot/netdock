@@ -1,0 +1,25 @@
+.sub-panel .sub-head { margin-bottom: 14px }
+.sub-panel table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: left }
+.sub-panel th, .sub-panel td { padding: 10px 8px; border-bottom: 1px solid var(--line) }
+.sub-panel th { background: #f5f8fc; font-weight: 500; color: #52647c; font-size: 12px }
+.sub-panel th:first-child { border-radius: 8px 0 0 0 }
+.sub-panel th:nth-child(2), .sub-panel td:nth-child(2) { width: 14%; text-align: right }
+.sub-panel th:nth-child(3), .sub-panel td:nth-child(3) { width: 22%; text-align: center }
+.sub-panel th:last-child { width: 120px; text-align: right; border-radius: 0 8px 0 0 }
+.sub-panel tbody tr:hover { background: #f8faff }
+.sub-panel td span { color: var(--muted); font-size: 12px }
+.sub-panel .sub-enabled { display: inline-flex; gap: 3px; align-items: center; color: #047553 }
+.sub-actions { display: flex; gap: 13px; justify-content: flex-end }
+.sub-panel .sub-actions button { min-height: 32px }
+.sub-panel .sub-dialog { width: 500px; max-width: 94vw }
+.sub-dialog label { display: grid; gap: 5px; margin-top: 13px }
+.sub-dialog label input { width: 100% }
+.sub-dialog .sub-check { display: flex; align-items: center; gap: 8px; cursor: pointer }
+.sub-dialog .sub-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--blue) }
+.sub-dialog .sb-row { padding-top: 16px; border-top: 1px solid var(--line) }
+.sub-dialog .sb-row .link { margin-right: auto }
+@container (max-width: 480px) {
+  .sub-panel th, .sub-panel td { padding-inline: 5px }
+  .sub-panel th:last-child { width: 103px }
+  .sub-actions { gap: 9px }
+}

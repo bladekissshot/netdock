@@ -1,0 +1,1196 @@
+//! Read-only adapter for the v2rayN 7.22.x SQLite schema and its active sing-box
+//! route/DNS template. Only catalog is intended for IPC. The rest contains secrets.
+use super::Plan;
+use regex::{Regex, RegexBuilder};
+use rusqlite::{Connection, OpenFlags, Row};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::Path,
+};
+
+type Result<T> = std::result::Result<T, String>;
+const SOURCE: &str = "无法只读导入 v2rayN 配置，请核对 7.22.x 数据目录与当前 sing-box 方案";
+const LAYOUT: &str = "当前方案缺少可识别的双入口、规则或 ISP 代理链，请核对 v2rayN 生成配置";
+const GROUP: &str = "无法还原 ISP 组、订阅筛选条件或 SOCKS5 落地，已保留原方案";
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    // Derived only. Never forward the persisted profile to the WebView.
+    #[serde(skip)]
+    pub catalog: Value,
+    pub subscriptions: Vec<Value>,
+    default_node: String,
+    nodes: Vec<Record>,
+    isp_source: String,
+    isp_filter: String,
+    landing: String,
+    routing_archive: Vec<Value>,
+    pub template: Value,
+    #[serde(skip)]
+    isp: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Record {
+    id: String,
+    name: String,
+    subscription: String,
+    managed: bool,
+    outbound: Value,
+}
+
+pub struct Node {
+    pub name: String,
+    pub outbound: Value,
+}
+
+impl Snapshot {
+    // Manual entries may belong to a subscription folder. They are not
+    // replaced during refresh and do not count towards its downloaded nodes.
+    pub(super) fn subscription_counts(&self) -> BTreeMap<&str, usize> {
+        let mut counts = BTreeMap::new();
+        for node in self.nodes.iter().filter(|n| n.managed) {
+            *counts.entry(node.subscription.as_str()).or_default() += 1;
+        }
+        counts
+    }
+}
+
+fn array(v: &Value) -> Result<&Vec<Value>> {
+    v.as_array().ok_or_else(|| LAYOUT.into())
+}
+fn string(v: &Value) -> Result<&str> {
+    v.as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| LAYOUT.into())
+}
+fn read_json(path: &Path) -> Result<Value> {
+    if fs::metadata(path).map_err(|_| SOURCE)?.len() > 16 * 1024 * 1024 {
+        return Err("配置文件过大，已停止导入".into());
+    }
+    let raw = zeroize::Zeroizing::new(fs::read(path).map_err(|_| SOURCE)?);
+    serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))
+        .map_err(|_| SOURCE.into())
+}
+fn label(raw: &str, fallback: &str, sensitive: &Regex) -> String {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().any(char::is_control) || sensitive.is_match(s) {
+        fallback.to_owned()
+    } else {
+        s.chars().take(96).collect()
+    }
+}
+
+struct Profile {
+    id: String,
+    kind: i32,
+    name: String,
+    subscription: String,
+    managed: bool,
+    extra: Value,
+    outbound: Value,
+}
+impl Profile {
+    fn read(row: &Row<'_>) -> Result<Self> {
+        let get = |key: &str| -> String {
+            row.get::<_, Option<String>>(key)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        };
+        let id = get("IndexId");
+        let kind = row.get("ConfigType").map_err(|_| SOURCE)?;
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(SOURCE.into());
+        }
+        let extra: Value = match get("ProtoExtra").as_str() {
+            "" => Value::Null,
+            raw => serde_json::from_str(raw).map_err(|_| SOURCE)?,
+        };
+        let mut outbound = Value::Null;
+        if !matches!(kind, 101 | 102) {
+            let server = get("Address");
+            let port: u16 = row.get("Port").map_err(|_| SOURCE)?;
+            let password = get("Password");
+            let insecure = get("AllowInsecure").eq_ignore_ascii_case("true");
+            let protocol = match kind {
+                11 => "anytls",
+                5 => "vless",
+                4 => "socks",
+                10 => "http",
+                _ => return Err("存在尚未支持的节点协议，无法无损导入".into()),
+            };
+            if server.is_empty()
+                || port == 0
+                || !matches!(get("Network").as_str(), "" | "tcp" | "raw")
+                || !get("Cert").is_empty()
+                || !get("CertSha").is_empty()
+                || !get("EchConfigList").is_empty()
+                || !get("VerifyPeerCertByName").is_empty()
+                || !get("Finalmask").is_empty()
+                || !get("Mldsa65Verify").is_empty()
+            {
+                return Err("存在缺失参数、特殊传输或附加证书，已停止导入".into());
+            }
+            outbound = json!({"type":protocol,"server":server,"server_port":port});
+            let security = get("StreamSecurity");
+            let sni = get("Sni");
+            if matches!(security.as_str(), "tls" | "reality") {
+                let mut tls = json!({"enabled":true,"insecure":insecure});
+                if !sni.is_empty() {
+                    tls["server_name"] = json!(sni);
+                }
+                let fp = get("Fingerprint");
+                if !fp.is_empty() {
+                    tls["utls"] = json!({"enabled":true,"fingerprint":fp});
+                }
+                let alpn = get("Alpn");
+                if !alpn.is_empty() {
+                    tls["alpn"] = json!(alpn.split(',').map(str::trim).collect::<Vec<_>>());
+                }
+                outbound["tls"] = tls;
+            } else if !security.is_empty() {
+                return Err("不支持该节点的传输安全设置".into());
+            }
+            match kind {
+                11 if security == "tls" && !password.is_empty() => {
+                    outbound["password"] = json!(password)
+                }
+                5 if security == "reality"
+                    && !password.is_empty()
+                    && !get("PublicKey").is_empty()
+                    && matches!(extra["VlessEncryption"].as_str(), None | Some("none" | "")) =>
+                {
+                    outbound["uuid"] = json!(password);
+                    outbound["flow"] = json!(extra["Flow"].as_str().unwrap_or_default());
+                    outbound["tls"]["reality"] = json!({"enabled":true,"public_key":get("PublicKey"),"short_id":get("ShortId")});
+                }
+                4 | 10 if security != "reality" => {
+                    if kind == 4 {
+                        outbound["version"] = json!("5");
+                    }
+                    outbound["username"] = json!(get("Username"));
+                    outbound["password"] = json!(password);
+                }
+                _ => return Err("节点参数不完整，无法建立等价的安全连接".into()),
+            }
+        }
+        Ok(Self {
+            id,
+            kind,
+            name: get("Remarks"),
+            subscription: get("Subid"),
+            managed: row
+                .get::<_, Option<i32>>("IsSub")
+                .map_err(|_| SOURCE)?
+                .unwrap_or(0)
+                == 1,
+            extra,
+            outbound,
+        })
+    }
+}
+
+fn resolve_chain(profiles: &[Profile]) -> Result<(&Profile, &Profile)> {
+    let mut chains = profiles.iter().filter(|p| p.kind == 102);
+    let chain = chains.next().ok_or(GROUP)?;
+    if chains.next().is_some() {
+        return Err(GROUP.into());
+    }
+    let (group_id, landing_id) = chain.extra["ChildItems"]
+        .as_str()
+        .and_then(|ids| ids.split_once(','))
+        .ok_or(GROUP)?;
+    let group = profiles
+        .iter()
+        .find(|p| p.id == group_id && p.kind == 101)
+        .ok_or(GROUP)?;
+    let landing = profiles
+        .iter()
+        .find(|p| p.id == landing_id && p.kind == 4)
+        .ok_or(GROUP)?;
+    Ok((landing, group))
+}
+
+pub fn read(dir: &Path) -> Result<Snapshot> {
+    let gui = read_json(&dir.join("guiConfigs/guiNConfig.json"))?;
+    let current = string(&gui["IndexId"])?;
+    let core = read_json(&dir.join("binConfigs/config.json"))?;
+    let mut db = Connection::open_with_flags(
+        dir.join("guiConfigs/guiNDB.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|_| SOURCE)?;
+    let tx = db.transaction().map_err(|_| SOURCE)?;
+    let mut subscriptions = Vec::new();
+    {
+        let mut q = tx
+            .prepare("SELECT Id, Remarks, Url, COALESCE(UserAgent,''), COALESCE(Filter,'') FROM SubItem WHERE Enabled = 1 ORDER BY Sort, rowid")
+            .map_err(|_| SOURCE)?;
+        let mut rows = q.query([]).map_err(|_| SOURCE)?;
+        while let Some(row) = rows.next().map_err(|_| SOURCE)? {
+            let id: String = row.get(0).map_err(|_| SOURCE)?;
+            let name: String = row.get(1).map_err(|_| SOURCE)?;
+            let url: String = row.get(2).map_err(|_| SOURCE)?;
+            let agent: String = row.get(3).map_err(|_| SOURCE)?;
+            let filter: String = row.get(4).map_err(|_| SOURCE)?;
+            subscriptions
+                .push(json!({"id":id,"name":name,"url":url,"userAgent":agent,"filter":filter}));
+        }
+    }
+    let mut profiles = Vec::new();
+    {
+        let mut q = tx
+            .prepare("SELECT * FROM ProfileItem ORDER BY rowid")
+            .map_err(|_| SOURCE)?;
+        let mut rows = q.query([]).map_err(|_| SOURCE)?;
+        while let Some(row) = rows.next().map_err(|_| SOURCE)? {
+            if profiles.len() >= 10_000 {
+                return Err("节点库过大".into());
+            }
+            profiles.push(Profile::read(row)?);
+        }
+    }
+    let mut routing_archive = Vec::new();
+    {
+        let mut q = tx.prepare("SELECT Id, Remarks, IsActive, RuleSet FROM RoutingItem WHERE Enabled=1 ORDER BY Sort, rowid").map_err(|_| SOURCE)?;
+        let mut rows = q.query([]).map_err(|_| SOURCE)?;
+        while let Some(row) = rows.next().map_err(|_| SOURCE)? {
+            let id: String = row.get(0).map_err(|_| SOURCE)?;
+            let name: String = row.get(1).map_err(|_| SOURCE)?;
+            let active: bool = row.get(2).map_err(|_| SOURCE)?;
+            let rules: String = row.get(3).map_err(|_| SOURCE)?;
+            let parsed: Vec<Value> = serde_json::from_str(&rules).map_err(|_| SOURCE)?;
+            routing_archive.push(json!({"id":id,"name":name,"active":active,"rules":parsed}));
+        }
+    }
+    let (landing, group) = resolve_chain(&profiles)?;
+    let template = template(dir, &core, &landing.outbound)?;
+    let mut snapshot = Snapshot {
+        catalog: Value::Null,
+        subscriptions,
+        default_node: current.to_owned(),
+        isp_source: string(&group.extra["SubChildItems"])?.to_owned(),
+        isp_filter: string(&group.extra["Filter"])?.to_owned(),
+        landing: landing.id.clone(),
+        routing_archive,
+        template,
+        isp: Vec::new(),
+        nodes: profiles
+            .into_iter()
+            .filter(|p| !p.outbound.is_null())
+            .map(|p| Record {
+                id: p.id,
+                name: p.name,
+                subscription: p.subscription,
+                managed: p.managed,
+                outbound: p.outbound,
+            })
+            .collect(),
+    };
+    refresh_catalog(&mut snapshot)?;
+    Ok(snapshot)
+}
+
+fn protocol(outbound: &Value) -> Option<&'static str> {
+    match outbound["type"].as_str()? {
+        "anytls" => Some("AnyTLS"),
+        "vless" => Some("VLESS"),
+        "trojan" => Some("Trojan"),
+        "vmess" => Some("VMess"),
+        _ => None,
+    }
+}
+
+pub fn refresh_catalog(snapshot: &mut Snapshot) -> Result<()> {
+    let sensitive = Regex::new(r"(?i)://|@|(?:\d{1,3}\.){3}\d{1,3}|[a-z0-9_-]{24,}").unwrap();
+    let mut groups = Vec::new();
+    let mut labels = BTreeMap::new();
+    for sub in &snapshot.subscriptions {
+        let id = string(&sub["id"])?;
+        let mut name = label(
+            string(&sub["name"])?,
+            &format!("订阅 {}", groups.len() + 1),
+            &sensitive,
+        );
+        if groups.contains(&name) {
+            name = format!("{} ({})", name, groups.len() + 1);
+        }
+        if labels.insert(id, name.clone()).is_some() {
+            return Err("重复的订阅 ID".into());
+        }
+        groups.push(name);
+    }
+    if snapshot.nodes.len() > 10000 || snapshot.isp_filter.is_empty() {
+        return Err(GROUP.into());
+    }
+    let filter = RegexBuilder::new(&snapshot.isp_filter)
+        .case_insensitive(true)
+        .size_limit(1024 * 1024)
+        .build()
+        .map_err(|_| GROUP)?;
+    let mut available = Vec::new();
+    let mut paths = Vec::new();
+    let mut ids = HashSet::new();
+    snapshot.isp.clear();
+    for record in &snapshot.nodes {
+        if record.id.is_empty() || !ids.insert(&record.id) {
+            return Err("节点 ID 为空或重复".into());
+        }
+        let Some(protocol) = protocol(&record.outbound) else {
+            if record.managed {
+                return Err("暂不支持该订阅节点类型".into());
+            }
+            continue;
+        };
+        let Some(group) = labels.get(record.subscription.as_str()) else {
+            continue;
+        };
+        let name = label(
+            &record.name,
+            &format!("节点 {}", available.len() + 1),
+            &sensitive,
+        );
+        let insecure = record.outbound["tls"]["insecure"] == true;
+        available.push(json!({"id":record.id,"group":group,"name":name,"protocol":protocol,"insecure":insecure}));
+        if record.subscription == snapshot.isp_source && filter.is_match(&record.name) {
+            snapshot.isp.push(record.id.clone());
+            paths.push(json!({"id":record.id,"name":name,"insecure":insecure}));
+        }
+    }
+    if paths.is_empty()
+        || !snapshot
+            .nodes
+            .iter()
+            .any(|r| r.id == snapshot.landing && r.outbound["type"] == "socks")
+    {
+        return Err(GROUP.into());
+    }
+    if !available.iter().any(|p| p["id"] == snapshot.default_node) {
+        return Err("默认节点不在当前订阅中，请检查 defaultNode".into());
+    }
+    let (rules, apps) = describe(&snapshot.template)?;
+    let count: usize = snapshot
+        .routing_archive
+        .iter()
+        .filter_map(|r| r["rules"].as_array())
+        .map(Vec::len)
+        .sum();
+    snapshot.catalog = json!({"nodes":available,"groups":groups,"defaultNode":snapshot.default_node,
+        "isp":paths,"rules":rules,"routes":snapshot.routing_archive.len(),"ruleCount":count,"apps":apps});
+    Ok(())
+}
+
+// Replace complete groups transactionally. A removed node cannot silently take
+// the ID of an unrelated server. Manual records in subscription groups survive.
+pub fn replace(snapshot: &mut Snapshot, updates: Vec<(String, Vec<Node>)>) -> Result<()> {
+    let mut candidate = snapshot.clone();
+    let mut seen = HashSet::new();
+    for (id, entries) in updates {
+        if entries.is_empty()
+            || !seen.insert(id.clone())
+            || !candidate.subscriptions.iter().any(|s| s["id"] == id)
+        {
+            return Err("订阅为空、重复或不存在".into());
+        }
+        let mut existing = BTreeMap::new();
+        for p in candidate
+            .nodes
+            .iter()
+            .filter(|p| p.subscription == id && p.managed)
+        {
+            let key = (p.name.clone(), protocol(&p.outbound).ok_or(SOURCE)?);
+            if existing.insert(key, p.id.clone()).is_some() {
+                return Err("原订阅中存在同名同协议节点，无法安全对应".into());
+            }
+        }
+        candidate
+            .nodes
+            .retain(|n| n.subscription != id || !n.managed);
+        let mut names = HashSet::new();
+        for node in entries {
+            let key = (
+                node.name.clone(),
+                protocol(&node.outbound).ok_or("不支持的订阅协议")?,
+            );
+            if !names.insert(key.clone()) {
+                return Err("订阅包含同名同协议节点，请先消除歧义".into());
+            }
+            let node_id = existing
+                .remove(&key)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            candidate.nodes.push(Record {
+                id: node_id,
+                name: node.name,
+                subscription: id.clone(),
+                managed: true,
+                outbound: node.outbound,
+            });
+        }
+    }
+    if !candidate
+        .nodes
+        .iter()
+        .any(|p| p.id == candidate.default_node)
+    {
+        return Err("更新后默认节点消失，未替换此组".into());
+    }
+    refresh_catalog(&mut candidate)?;
+    *snapshot = candidate;
+    Ok(())
+}
+
+// Never forward arbitrary generated inbounds, services, log destinations, config
+// providers or the old controller. Only reuse the active route/DNS semantics.
+fn template(dir: &Path, core: &Value, landing: &Value) -> Result<Value> {
+    let old = array(&core["outbounds"])?;
+    let selector = old.iter().find(|o| o["type"] == "selector").ok_or(LAYOUT)?;
+    let isp = string(&selector["tag"])?;
+    let fixed = array(&core["inbounds"])?.get(1).ok_or(LAYOUT)?;
+    let fixed_tag = string(&fixed["tag"])?;
+    let socks: Vec<_> = old.iter().filter(|o| o["type"] == "socks").collect();
+    if socks.is_empty()
+        || socks.iter().any(|o| {
+            ["server", "server_port", "username", "password"]
+                .iter()
+                .any(|k| o[*k] != landing[*k])
+                || !old.iter().any(|h| {
+                    h["tag"] == o["detour"]
+                        && matches!(h["type"].as_str(), Some("anytls" | "vless"))
+                })
+        })
+    {
+        return Err(GROUP.into());
+    }
+    let mut route = core["route"].clone();
+    if route["final"] != "proxy"
+        || route["default_domain_resolver"]["server"]
+            .as_str()
+            .is_none()
+    {
+        return Err(LAYOUT.into());
+    }
+    let sets = route["rule_set"].as_array_mut().ok_or(LAYOUT)?;
+    for s in sets {
+        let tag = string(&s["tag"])?;
+        if !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || s["type"] != "local"
+            || s["format"] != "binary"
+        {
+            return Err(LAYOUT.into());
+        }
+        let file = dir.join("bin/srss").join(format!("{tag}.srs"));
+        if !file.is_file() {
+            return Err("缺少本地 SRS 规则库，请在 v2rayN 中更新规则资源后重试".into());
+        }
+        *s = json!({"type":"local","format":"binary","tag":tag,"path":file});
+    }
+    let rules = route["rules"].as_array_mut().ok_or(LAYOUT)?;
+    rules.retain(|r| r.get("clash_mode").is_none());
+    for r in &mut *rules {
+        if r["outbound"] == isp {
+            r["outbound"] = json!("isp");
+        } else if r.get("outbound").is_some()
+            && !matches!(r["outbound"].as_str(), Some("proxy" | "direct"))
+        {
+            return Err(LAYOUT.into());
+        }
+        if let Some(inbound) = r.get("inbound") {
+            if inbound != &json!([fixed_tag]) || r["outbound"] != "isp" {
+                return Err(LAYOUT.into());
+            }
+            r["inbound"] = json!(["fixed"]);
+        }
+    }
+    if !rules.iter().any(|r| r["inbound"] == json!(["fixed"]))
+        || !rules
+            .iter()
+            .any(|r| r["outbound"] == "isp" && r.get("domain_suffix").is_some())
+    {
+        return Err(LAYOUT.into());
+    }
+    let mut dns = core["dns"].clone();
+    for s in array(&dns["servers"])? {
+        if !matches!(s["type"].as_str(), Some("udp" | "https" | "hosts"))
+            || (s["type"] == "hosts" && s.get("path").is_some())
+            || s.get("tls").is_some()
+            || s.get("headers").is_some()
+            || (s.get("detour").is_some() && s["detour"] != "proxy")
+        {
+            return Err(LAYOUT.into());
+        }
+    }
+    dns["rules"]
+        .as_array_mut()
+        .ok_or(LAYOUT)?
+        .retain(|r| r.get("clash_mode").is_none());
+    Ok(json!({
+        "route": {"default_domain_resolver":route["default_domain_resolver"],"rules":route["rules"],
+            "rule_set":route["rule_set"],"final":"proxy"},
+        "dns":{"servers":dns["servers"],"rules":dns["rules"],"final":dns["final"],
+            "independent_cache":dns["independent_cache"]==true}
+    }))
+}
+
+fn describe(t: &Value) -> Result<(Vec<Value>, Vec<String>)> {
+    let mut list = Vec::new();
+    let mut apps = Vec::new();
+    let mut resolved = false;
+    for r in array(&t["route"]["rules"])? {
+        let target = match r["outbound"].as_str() {
+            Some("proxy") => "normal",
+            Some("direct") => "direct",
+            Some("isp") => "isp",
+            _ if r["action"] == "reject" => "block",
+            _ => {
+                if r["action"] == "resolve" {
+                    resolved = true;
+                }
+                continue;
+            }
+        };
+        if r["ip_is_private"] == true {
+            list.push(json!({"target":target,"kind":"私有地址","values":[if resolved {"解析后"} else {"解析前"}]}));
+        }
+        for (key, kind) in [
+            ("inbound", "入口"),
+            ("process_path", "进程路径"),
+            ("domain", "完整域名"),
+            ("domain_suffix", "域名后缀"),
+            ("domain_keyword", "域名关键词"),
+            ("domain_regex", "域名正则"),
+            ("rule_set", "规则集"),
+            ("ip_cidr", "IP 网段"),
+            ("network", "网络协议"),
+            ("port", "目标端口"),
+        ] {
+            if let Some(values) = r.get(key) {
+                let items = values
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_else(|| std::slice::from_ref(values));
+                let values: Vec<String> = items
+                    .iter()
+                    .map(|item| match item {
+                        Value::String(s) => Ok(s.clone()),
+                        Value::Number(n) => Ok(n.to_string()),
+                        _ => Err(LAYOUT),
+                    })
+                    .collect::<std::result::Result<_, _>>()?;
+                if key == "process_path" {
+                    if target != "isp" {
+                        return Err(LAYOUT.into());
+                    }
+                    apps.extend(values.iter().cloned());
+                }
+                list.push(json!({"kind":kind,"values":values,"target":target}));
+            }
+        }
+    }
+    Ok((list, apps))
+}
+
+fn action(target: &str) -> Result<Value> {
+    match target {
+        "normal" => Ok(json!({"outbound":"proxy"})),
+        "isp" => Ok(json!({"outbound":"isp"})),
+        "direct" => Ok(json!({"outbound":"direct"})),
+        "block" => Ok(json!({"action":"reject"})),
+        _ => Err("请选择有效的分流出口".into()),
+    }
+}
+fn pattern(path: &str) -> Result<String> {
+    let raw = path.trim().replace('/', "\\");
+    let invalid = || "应用规则需要 exe 文件名或完整 Windows 路径".to_owned();
+    if raw.len() > 2048
+        || raw.chars().any(|c| c.is_control() || "*?\"<>|".contains(c))
+        || !raw.to_ascii_lowercase().ends_with(".exe")
+        || raw.len() <= 4
+    {
+        return Err(invalid());
+    }
+    if raw.contains('\\') {
+        if !raw.as_bytes()[0].is_ascii_alphabetic()
+            || !raw[1..].starts_with(":\\")
+            || raw[2..].contains(':')
+            || raw.split('\\').any(|s| matches!(s, "" | "." | ".."))
+        {
+            return Err(invalid());
+        }
+        Ok(format!("(?i)^{}$", regex::escape(&raw)))
+    } else {
+        if raw.contains(':') {
+            return Err(invalid());
+        }
+        Ok(format!(r"(?i)(^|\\){}$", regex::escape(&raw)))
+    }
+}
+
+fn suffix(value: &str) -> Result<String> {
+    let domain = value
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if domain.len() > 253
+        || domain.split('.').any(|s| {
+            s.is_empty()
+                || s.len() > 63
+                || s.starts_with('-')
+                || s.ends_with('-')
+                || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || domain.parse::<std::net::IpAddr>().is_ok()
+    {
+        return Err("请填写域名或 HTTP(S) 网址，例如 example.com".into());
+    }
+    Ok(domain)
+}
+
+fn ip_range(raw: &str) -> Result<String> {
+    use std::net::IpAddr;
+    const BAD: &str = "请填写 IPv4、IPv6 地址或有效的 CIDR 网段";
+    let (addr, bits) = match raw.split_once('/') {
+        Some((addr, n)) => (addr, Some(n.parse::<u8>().map_err(|_| BAD)?)),
+        None => (raw, None),
+    };
+    let ip = addr.parse::<IpAddr>().map_err(|_| BAD)?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    let n = bits.unwrap_or(max);
+    if n > max {
+        return Err(BAD.into());
+    }
+    Ok(format!("{ip}/{n}"))
+}
+
+// Run before persisting a plan, including its disabled rules. A pasted URL
+// identifies a host, never a path, cookie, query or fragment.
+pub fn normalize_domains(plan: &mut Plan) -> Result<()> {
+    if plan.domains.len() > 2048 {
+        return Err("自定义规则过多".into());
+    }
+    let mut seen = HashSet::new();
+    for rule in &mut plan.domains {
+        let raw = rule.suffix.trim();
+        if raw.len() > 8192 || raw.chars().any(char::is_control) {
+            return Err("规则值过长或含有控制字符".into());
+        }
+        let mut value = raw.to_owned();
+        if raw.contains("://") {
+            let url = tauri::Url::parse(raw).map_err(|_| "无法识别网址")?;
+            if !matches!(url.scheme(), "http" | "https")
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err("请填写不含账号信息的 HTTP(S) 网址".into());
+            }
+            value = url
+                .host_str()
+                .ok_or("网址缺少主机名")?
+                .trim_matches(['[', ']'])
+                .to_owned();
+            if value.parse::<std::net::IpAddr>().is_ok() {
+                rule.kind = "ip".into();
+            } else if rule.kind == "regex" {
+                value = format!("^{}$", regex::escape(&value));
+            }
+        }
+        if !rule.enabled {
+            rule.suffix = value;
+            continue;
+        }
+        if value.is_empty() {
+            return Err("请补充已启用规则的匹配条件".into());
+        }
+        rule.suffix = match rule.kind.as_str() {
+            "suffix" | "full" => suffix(&value)?,
+            "keyword"
+                if value.len() <= 253
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')) =>
+            {
+                value.to_ascii_lowercase()
+            }
+            "keyword" => return Err("关键词只允许字母、数字、点、下划线和短横线".into()),
+            "ip" => ip_range(&value)?,
+            "regex" => {
+                if value.len() > 1024 {
+                    return Err("域名正则表达式过长".into());
+                }
+                RegexBuilder::new(&value)
+                    .size_limit(1024 * 1024)
+                    .build()
+                    .map_err(|_| "无法识别域名正则表达式")?;
+                value
+            }
+            _ => return Err("不支持的匹配方式".into()),
+        };
+        action(&rule.target)?;
+        if !seen.insert((rule.kind.clone(), rule.suffix.clone())) {
+            return Err("重复的已启用分流条件".into());
+        }
+    }
+    Ok(())
+}
+
+fn normal_rules(
+    plan: &Plan,
+    direct_dns: &Value,
+    remote_dns: &Value,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let mut routes = Vec::new();
+    let mut dns = Vec::new();
+    match plan.route_mode.as_str() {
+        "global" => {
+            routes.push(json!({"inbound":["normal"],"outbound":"proxy"}));
+            dns.push(json!({"inbound":["normal"],"server":remote_dns}));
+        }
+        "direct" => {} // Short-circuit the normal inbound before sniff / hijack-dns.
+        "rule" => {
+            for domain in plan.domains.iter().filter(|d| d.enabled) {
+                let field = match domain.kind.as_str() {
+                    "full" => "domain",
+                    "suffix" => "domain_suffix",
+                    "keyword" => "domain_keyword",
+                    "regex" => "domain_regex",
+                    "ip" => "ip_cidr",
+                    _ => return Err("不支持的匹配方式".into()),
+                };
+                let mut route = action(&domain.target)?;
+                route["inbound"] = json!(["normal"]);
+                route[field] = json!([domain.suffix]);
+                routes.push(route);
+                // An IP range is a destination predicate, not a DNS response
+                // filter. Adding it to the resolver could trigger extra queries.
+                if field == "ip_cidr" {
+                    continue;
+                }
+                let mut resolver = match domain.target.as_str() {
+                    "block" => json!({"action":"reject"}),
+                    "direct" => json!({"server":direct_dns}),
+                    _ => json!({"server":remote_dns}),
+                };
+                resolver["inbound"] = json!(["normal"]);
+                resolver[field] = json!([domain.suffix]);
+                dns.push(resolver);
+            }
+        }
+        _ => return Err("请选用规则、全局或直连模式".into()),
+    }
+    Ok((routes, dns))
+}
+
+// ISP is always a group of complete chains. A broken/empty selection must never
+// become the normal outbound, or a direct SOCKS connection without a detour.
+fn outbounds(snapshot: &Snapshot, plan: &Plan) -> Result<Vec<Value>> {
+    let id = if plan.node.is_empty() {
+        string(&snapshot.catalog["defaultNode"])?
+    } else {
+        &plan.node
+    };
+    let records: BTreeMap<_, _> = snapshot
+        .nodes
+        .iter()
+        .map(|r| (r.id.as_str(), &r.outbound))
+        .collect();
+    let mut proxy = records
+        .get(id)
+        .copied()
+        .filter(|o| protocol(o).is_some())
+        .ok_or("所选机场节点已不存在，请重新选择")?
+        .clone();
+    proxy["tag"] = json!("proxy");
+    let mut out = vec![proxy, json!({"tag":"direct","type":"direct"})];
+    let mut paths = Vec::new();
+    for (i, item) in snapshot.isp.iter().enumerate() {
+        if !plan.isp.is_empty() && &plan.isp != item {
+            continue;
+        }
+        let mut hop = records.get(item.as_str()).copied().ok_or(GROUP)?.clone();
+        let mut endpoint = records
+            .get(snapshot.landing.as_str())
+            .copied()
+            .ok_or(GROUP)?
+            .clone();
+        let tag = format!("isp-path-{i}");
+        hop["tag"] = json!(format!("hop-{i}"));
+        endpoint["tag"] = json!(tag);
+        endpoint["detour"] = hop["tag"].clone();
+        paths.push(tag);
+        out.extend([hop, endpoint]);
+    }
+    if paths.is_empty() {
+        return Err("所选 ISP 前置线路已不存在，请重新选择".into());
+    }
+    if plan.isp.is_empty() {
+        out.push(json!({"type":"urltest","tag":"isp","outbounds":paths,"interrupt_exist_connections":false}));
+    } else {
+        out.push(json!({"type":"selector","tag":"isp","outbounds":paths,"interrupt_exist_connections":false}));
+    }
+    Ok(out)
+}
+
+pub fn compile(snapshot: &Snapshot, plan: &Plan) -> Result<Value> {
+    if plan.port == plan.isp_port || plan.port == 0 || plan.isp_port == 0 {
+        return Err("请指定两个不同的有效端口".into());
+    }
+    if plan.apps.len() > 256 || plan.domains.len() > 2048 {
+        return Err("自定义规则过多".into());
+    }
+    let mut normalized = plan.clone();
+    normalize_domains(&mut normalized)?;
+    let plan = &normalized;
+    let mut out = outbounds(snapshot, plan)?;
+    let mut config = json!({"dns":snapshot.template["dns"],"route":snapshot.template["route"]});
+    config["log"] = json!({"level":"warn"});
+    config["inbounds"] = json!([
+        {"type":"mixed","tag":"normal","listen":"127.0.0.1","listen_port":plan.port},
+        {"type":"mixed","tag":"fixed","listen":"127.0.0.1","listen_port":plan.isp_port}
+    ]);
+    let mut rules = Vec::new();
+    if plan.route_mode == "direct" {
+        // Only the ordinary mixed inlet bypasses sniff, DNS hijacking and
+        // UDP rejection. Its direct dialer must not inherit proxy DoH.
+        config["dns"]["independent_cache"] = json!(true);
+        config["dns"]["servers"]
+            .as_array_mut()
+            .ok_or(LAYOUT)?
+            .push(json!({"type":"local","tag":"normal-local"}));
+        out.push(json!({"type":"direct","tag":"normal-direct","domain_resolver":{"server":"normal-local"}}));
+        rules.push(json!({"inbound":["normal"],"outbound":"normal-direct"}));
+    }
+    let direct_dns = array(&config["dns"]["servers"])?
+        .iter()
+        .find(|s| s["type"] == "https" && s.get("detour").is_none())
+        .and_then(|s| s.get("tag"))
+        .ok_or(LAYOUT)?
+        .clone();
+    let (mut custom, dns_custom) = normal_rules(plan, &direct_dns, &config["dns"]["final"])?;
+    let mut matches = Vec::new();
+    let mut unique = HashSet::new();
+    for app in &plan.apps {
+        let pat = pattern(&app.path)?;
+        if !unique.insert(pat.to_lowercase()) {
+            return Err("重复的应用规则".into());
+        }
+        let mut rule = action(&app.target)?;
+        rule["process_path_regex"] = json!([pat]);
+        matches.push(pat);
+        custom.push(rule);
+    }
+    if plan.tun {
+        // Bypass BEFORE sniff/hijack/UDP 443 policies. A non-selected program
+        // should not inherit the VPN user's public proxy or DNS rules.
+        if !matches.is_empty() {
+            rules.push(json!({"type":"logical","mode":"and","rules":[
+                {"inbound":["app-tun"]},{"process_path_regex":matches,"invert":true}
+            ],"outbound":"direct"}));
+        } else {
+            rules.push(json!({"inbound":["app-tun"],"outbound":"direct"}));
+        }
+        custom.push(json!({"inbound":["app-tun"],"outbound":"direct"}));
+    }
+    let mut inserted = false;
+    for rule in array(&config["route"]["rules"])? {
+        if rule.get("process_path").is_some() {
+            continue;
+        }
+        rules.push(rule.clone());
+        if rule["inbound"] == json!(["fixed"]) {
+            rules.append(&mut custom);
+            inserted = true;
+        }
+    }
+    if !inserted {
+        return Err(LAYOUT.into());
+    }
+    config["route"]["rules"] = json!(rules);
+    if !plan.apps.is_empty() {
+        config["route"]["find_process"] = json!(true);
+    }
+    let dns_rules = config["dns"]["rules"].as_array_mut().ok_or(LAYOUT)?;
+    let pos = dns_rules
+        .iter()
+        .position(|r| r.get("domain_suffix").is_some() && r["server"] != direct_dns)
+        .unwrap_or(dns_rules.len());
+    dns_rules.splice(pos..pos, dns_custom);
+    let mut servers: Vec<_> = out
+        .iter()
+        .filter_map(|o| o["server"].as_str())
+        .filter(|s| s.parse::<std::net::IpAddr>().is_err())
+        .collect();
+    servers.sort_unstable();
+    servers.dedup();
+    if !servers.is_empty() {
+        // Prevent a new node's own hostname from going to the DoH server
+        // reached through that same node. Hosts entries retain priority.
+        let pos = dns_rules
+            .iter()
+            .position(|r| r["ip_accept_any"] != true)
+            .unwrap_or(0);
+        dns_rules.insert(pos, json!({"domain":servers,"server":direct_dns}));
+    }
+    if plan.route_mode == "direct" {
+        dns_rules.insert(0, json!({"inbound":["normal"],"server":"normal-local"}));
+    }
+    config["outbounds"] = Value::Array(out);
+    Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{AppRule, DomainRule};
+    use super::*;
+
+    fn profile() -> Snapshot {
+        let mut data: Snapshot = serde_json::from_value(json!({
+            "subscriptions":[{"id":"a","name":"Test","url":"https://example.invalid/private-source"}],
+            "defaultNode":"one","ispSource":"a","ispFilter":"^route","landing":"fixed-id",
+            "nodes":[
+                {"id":"one","name":"Route A","managed":true,"subscription":"a",
+                 "outbound":{"type":"anytls","server":"one.invalid","password":"dummy-private","tls":{"insecure":true}}},
+                {"id":"two","name":"Route B","managed":true,"subscription":"a",
+                 "outbound":{"type":"vless","server":"two.invalid"}},
+                {"id":"fixed-id","name":"Private ISP","managed":false,"subscription":"a",
+                 "outbound":{"type":"socks","server":"192.0.2.1","username":"dummy-user"}}
+            ],
+            "routingArchive":[{"rules":[{}]}],
+            "template":{
+                "route":{"rules":[
+                    {"action":"sniff"},{"action":"hijack-dns","port":[53]},
+                    {"network":["udp"],"port":[443],"action":"reject"},
+                    {"ip_is_private":true,"outbound":"direct"},
+                    {"inbound":["fixed"],"outbound":"isp"},
+                    {"process_path":["C:\\App\\test.exe"],"outbound":"isp"},
+                    {"domain_suffix":["old.invalid"],"outbound":"isp"}
+                ],"final":"proxy"},
+                "dns":{"servers":[{"type":"https","tag":"local"}],
+                    "rules":[{"domain_suffix":["old.invalid"],"server":"remote"}],"final":"remote"}
+            }
+        })).unwrap();
+        refresh_catalog(&mut data).unwrap();
+        data
+    }
+
+    #[test]
+    fn subscription_refresh_preserves_identity_and_manual_records() {
+        let mut data = profile();
+        for private in [
+            "private-source",
+            "dummy-private",
+            "dummy-user",
+            "one.invalid",
+        ] {
+            assert!(!data.catalog.to_string().contains(private));
+        }
+        assert!(data.catalog["nodes"][0]["insecure"] == true);
+        let before = serde_json::to_vec(&data).unwrap();
+        let change = |name: &str| {
+            vec![(
+                "a".to_owned(),
+                vec![Node {
+                    name: name.into(),
+                    outbound: json!({"type":"anytls","server":"new.invalid"}),
+                }],
+            )]
+        };
+        assert!(replace(&mut data, change("unmatched")).is_err());
+        assert_eq!(before, serde_json::to_vec(&data).unwrap());
+        replace(&mut data, change("Route A")).unwrap();
+        assert_eq!(data.isp, ["one"]);
+        assert!(data.catalog["nodes"][0]["insecure"] == false);
+        assert!(data.nodes.iter().any(|n| n.id == "fixed-id"));
+        let settings = compile(&data, &Plan::default()).unwrap();
+        assert_eq!(settings["outbounds"][0]["server"], "new.invalid");
+    }
+
+    #[test]
+    fn manual_selection_keeps_the_socks_hop_and_rejects_a_missing_front() {
+        let s = profile();
+        let mut plan = Plan::default();
+        let auto = compile(&s, &plan).unwrap();
+        assert_eq!(auto["outbounds"][6]["type"], "urltest");
+        assert_eq!(
+            auto["outbounds"][6]["outbounds"],
+            json!(["isp-path-0", "isp-path-1"])
+        );
+        plan.isp = "two".into();
+        let cfg = compile(&s, &plan).unwrap();
+        let out = &cfg["outbounds"];
+        assert_eq!(out[2]["type"], "vless");
+        assert_eq!(out[3]["type"], "socks");
+        assert_eq!(out[3]["detour"], out[2]["tag"]);
+        assert_eq!(out[4]["outbounds"][0], out[3]["tag"]);
+        plan.isp = "removed".into();
+        assert!(compile(&s, &plan).is_err());
+    }
+
+    #[test]
+    fn tun_guard_precedes_dns_and_udp_and_edited_rules_replace_the_originals() {
+        let s = profile();
+        let plan = Plan {
+            tun: true,
+            apps: vec![AppRule {
+                path: "Example.exe".into(),
+                target: "normal".into(),
+            }],
+            domains: vec![DomainRule {
+                suffix: "Old.invalid".into(),
+                target: "block".into(),
+                enabled: true,
+                kind: "suffix".into(),
+            }],
+            ..Plan::default()
+        };
+        let cfg = compile(&s, &plan).unwrap();
+        let r = &cfg["route"]["rules"];
+        assert_eq!(r[0]["rules"][0]["inbound"][0], "app-tun");
+        assert_eq!(r[0]["rules"][1]["invert"], true);
+        assert_eq!(r[0]["outbound"], "direct");
+        assert_eq!(r[5]["inbound"][0], "fixed");
+        assert_eq!(r[6]["action"], "reject");
+        assert_eq!(r[6]["inbound"], json!(["normal"]));
+        assert_eq!(r[7]["outbound"], "proxy");
+        assert_eq!(r[8]["outbound"], "direct");
+        assert_eq!(r[8]["inbound"], json!(["app-tun"]));
+        assert_eq!(r[9]["outbound"], "isp");
+        assert!(!r.to_string().contains("test.exe"));
+        let matcher = Regex::new(r[7]["process_path_regex"][0].as_str().unwrap()).unwrap();
+        assert!(matcher.is_match(r"C:\Example\EXAMPLE.EXE"));
+        assert!(!matcher.is_match(r"C:\Example\notexample.exe"));
+        assert_eq!(cfg["dns"]["rules"][1]["action"], "reject");
+        assert!(pattern(r"C:\..\App.exe").is_err());
+        assert!(suffix("https://example.invalid").is_err());
+    }
+
+    fn domain(kind: &str, value: &str, target: &str) -> DomainRule {
+        DomainRule {
+            kind: kind.into(),
+            suffix: value.into(),
+            target: target.into(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn url_hosts_and_non_domain_rules_are_normalized_before_storage() {
+        let mut plan = Plan {
+            domains: vec![
+                domain(
+                    "full",
+                    "https://APP.Example.invalid:8443/path?private=1#hidden",
+                    "isp",
+                ),
+                domain("keyword", "CLOUD", "normal"),
+                domain("ip", "192.0.2.0/24", "direct"),
+                domain("regex", r"^api[0-9]+\.invalid$", "block"),
+                domain("suffix", "https://[2001:db8::1]/?private=2", "isp"),
+                DomainRule {
+                    enabled: false,
+                    ..domain("suffix", "https://off.invalid/?private=3", "isp")
+                },
+            ],
+            ..Plan::default()
+        };
+        normalize_domains(&mut plan).unwrap();
+        assert_eq!(plan.domains[0].suffix, "app.example.invalid");
+        assert_eq!(plan.domains[4].kind, "ip");
+        assert_eq!(plan.domains[4].suffix, "2001:db8::1/128");
+        assert!(!serde_json::to_string(&plan).unwrap().contains("private="));
+        let cfg = compile(&profile(), &plan).unwrap();
+        let routes = &cfg["route"]["rules"];
+        assert_eq!(routes[5]["domain"][0], "app.example.invalid");
+        assert_eq!(routes[5]["outbound"], "isp");
+        assert_eq!(routes[6]["domain_keyword"][0], "cloud");
+        assert_eq!(routes[7]["ip_cidr"][0], "192.0.2.0/24");
+        assert_eq!(routes[8]["domain_regex"][0], r"^api[0-9]+\.invalid$");
+        assert_eq!(routes[9]["ip_cidr"][0], "2001:db8::1/128");
+        assert!(!cfg.to_string().contains("off.invalid"));
+        let dns = &cfg["dns"]["rules"];
+        assert_eq!(dns[1]["server"], "remote");
+        assert_eq!(dns[1]["inbound"], json!(["normal"]));
+        assert_eq!(dns[3]["action"], "reject");
+        assert!(!dns.to_string().contains("ip_cidr"));
+    }
+
+    #[test]
+    fn global_and_direct_take_precedence_only_on_the_normal_inlet() {
+        let mut plan = Plan {
+            route_mode: "global".into(),
+            tun: true,
+            apps: vec![AppRule {
+                path: "Editor.exe".into(),
+                target: "isp".into(),
+            }],
+            domains: vec![domain("suffix", "blocked.invalid", "block")],
+            ..Plan::default()
+        };
+        let cfg = compile(&profile(), &plan).unwrap();
+        assert!(!cfg.to_string().contains("blocked.invalid"));
+        let rules = &cfg["route"]["rules"];
+        assert_eq!(rules[4]["ip_is_private"], true);
+        assert_eq!(rules[5]["inbound"], json!(["fixed"]));
+        assert_eq!(rules[6], json!({"inbound":["normal"],"outbound":"proxy"}));
+        assert_eq!(rules[7]["outbound"], "isp");
+        assert!(rules[7].get("process_path_regex").is_some());
+        assert_eq!(
+            cfg["dns"]["rules"][1],
+            json!({"inbound":["normal"],"server":"remote"})
+        );
+        plan.route_mode = "direct".into();
+        let cfg = compile(&profile(), &plan).unwrap();
+        assert!(!cfg.to_string().contains("blocked.invalid"));
+        let rules = &cfg["route"]["rules"];
+        assert_eq!(
+            rules[0],
+            json!({"inbound":["normal"],"outbound":"normal-direct"})
+        );
+        assert_eq!(rules[6]["inbound"], json!(["fixed"]));
+        assert_eq!(rules[7]["outbound"], "isp");
+        assert!(rules[7].get("process_path_regex").is_some());
+        let dialer = cfg["outbounds"].as_array().unwrap().last().unwrap();
+        assert_eq!(dialer["domain_resolver"]["server"], "normal-local");
+        assert_eq!(cfg["dns"]["servers"][1]["type"], "local");
+        assert_eq!(cfg["dns"]["independent_cache"], true);
+        assert_eq!(
+            cfg["dns"]["rules"][0],
+            json!({"inbound":["normal"],"server":"normal-local"})
+        );
+    }
+
+    #[test]
+    fn invalid_patterns_and_conflicting_hosts_are_rejected() {
+        for (kind, value) in [
+            ("ip", "192.0.2.1/33"),
+            ("ip", "::1/129"),
+            ("full", "https://name:pass@example.invalid/"),
+            ("regex", "(?=test)"),
+            ("keyword", "?token=x"),
+            ("suffix", ""),
+            ("unknown", "x"),
+        ] {
+            let mut plan = Plan {
+                domains: vec![domain(kind, value, "isp")],
+                ..Plan::default()
+            };
+            assert!(normalize_domains(&mut plan).is_err());
+        }
+        let mut plan = Plan {
+            domains: vec![
+                domain("full", "ExAmple.invalid", "normal"),
+                domain("full", "https://example.invalid/a", "isp"),
+            ],
+            ..Plan::default()
+        };
+        assert!(normalize_domains(&mut plan).is_err());
+        plan.domains[1].enabled = false;
+        assert!(normalize_domains(&mut plan).is_ok());
+    }
+}
