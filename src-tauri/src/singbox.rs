@@ -8,6 +8,8 @@ mod import;
 #[cfg(windows)]
 mod ipv6;
 #[cfg(windows)]
+mod fallback;
+#[cfg(windows)]
 pub(crate) use ipv6::worker as ipv6_worker;
 #[cfg(windows)]
 mod manage;

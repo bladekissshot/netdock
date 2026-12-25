@@ -1,6 +1,6 @@
 use super::{
     import::{self, Snapshot},
-    office, runtime, startup, steam, storage, subscriptions, system, Plan,
+    fallback, office, runtime, startup, steam, storage, subscriptions, system, Plan,
 };
 use crate::{bindings, oc, BindingAccess};
 use serde_json::{json, Value};
@@ -26,6 +26,7 @@ struct Active {
     id: uuid::Uuid,
     sample: startup::Sample,
     running: runtime::Running,
+    ipv6: Option<fallback::Session>,
     plan: Plan,
     config: Value,
 }
@@ -444,7 +445,7 @@ pub(crate) fn with_codex_route<T>(
     let mut plan = saved.clone();
     set_codex_mode(&mut plan, subscription);
     let cfg = compile(state.source.as_ref().ok_or(NO_SOURCE)?, &plan)?;
-    runtime::check(&storage::exe(&dir), &cfg)?;
+    fallback::check(&storage::exe(&dir), &cfg, &plan)?;
     if crate::codex::cancelled(app) {
         return Err("操作已取消".into());
     }
@@ -560,6 +561,7 @@ impl State {
         json!({"catalog":self.source.as_ref().map(|s|&s.catalog),"plan":self.plan,"active":active,
           "ispSites":ISP_WEB_DOMAINS,"autoConnect":self.preference.auto_connect,"starting":self.starting,
           "startupError":self.startup_error,"google":self.active.as_ref().and_then(|a|a.sample.get()),
+          "ipv6":self.active.as_ref().and_then(|a|a.ipv6.as_ref()).map(|s|s.view()),
           "running":active.is_some(),"needsRestart":active.is_some() && self.needs_restart,"notice":if notice.is_empty(){&self.notice}else{&notice},
           "version":if self.source.is_some(){"1.13.14"}else{""},
           "readOnly":tauri::is_dev(),"portsBusy":system::busy(&self.plan,active),
@@ -601,9 +603,11 @@ impl State {
         Ok(())
     }
     fn launch(&mut self, dir: &Path, plan: Plan, config: &Value) -> Result<(), String> {
+        let mut live = config.clone();
+        let mut ipv6 = fallback::Session::prepare(&mut live, &plan)?;
         let mut running = runtime::start(
             &storage::exe(dir),
-            config,
+            &live,
             plan.tun,
             [plan.port, plan.isp_port],
         )?;
@@ -613,8 +617,12 @@ impl State {
                 return Err(err);
             }
         }
+        if let Some(session) = &mut ipv6 {
+            session.start();
+        }
         self.active = Some(Active {
             id: uuid::Uuid::new_v4(),
+            ipv6,
             sample: startup::begin(plan.port),
             running,
             plan,
@@ -692,7 +700,7 @@ impl State {
             return Err("Codex 正在切换，未自动更改代理".into());
         }
         let cfg = compile(self.source.as_ref().ok_or(NO_SOURCE)?, &plan)?;
-        runtime::check(&storage::exe(dir), &cfg)?;
+        fallback::check(&storage::exe(dir), &cfg, &plan)?;
         self.activate(dir, plan, &cfg, app)?;
         self.notice.clear();
         Ok(())
@@ -888,7 +896,7 @@ pub fn handle(
                 set_codex_mode(&mut plan, sub);
             }
             let cfg = compile(state.source.as_ref().ok_or(NO_SOURCE)?, &plan)?;
-            runtime::check(&storage::exe(&dir), &cfg)?;
+            fallback::check(&storage::exe(&dir), &cfg, &plan)?;
             match action {
                 "save" => {
                     storage::save(&dir.join(storage::PLAN), &plan)?;
@@ -1722,6 +1730,7 @@ mod tests {
         drop((a, b));
         let mut active = Active {
             id: uuid::Uuid::new_v4(),
+            ipv6: None,
             sample: Default::default(),
             running: runtime::start(&exe, &cfg, false, [plan.port, plan.isp_port])?,
             plan,
