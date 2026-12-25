@@ -1,7 +1,9 @@
 //! Read-only adapter for the v2rayN 7.22.x SQLite schema and its active sing-box
 //! route/DNS template. Only catalog is intended for IPC. The rest contains secrets.
-use super::Plan;
+use super::{BaseRule, Plan};
+mod routes;
 use regex::{Regex, RegexBuilder};
+pub use routes::materialize;
 use rusqlite::{Connection, OpenFlags, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,6 +24,8 @@ pub struct Snapshot {
     // Derived only. Never forward the persisted profile to the WebView.
     #[serde(skip)]
     pub catalog: Value,
+    #[serde(skip)]
+    pub oc_domains: Vec<String>,
     pub subscriptions: Vec<Value>,
     default_node: String,
     nodes: Vec<Record>,
@@ -272,6 +276,7 @@ pub fn read(dir: &Path) -> Result<Snapshot> {
     let template = template(dir, &core, &landing.outbound)?;
     let mut snapshot = Snapshot {
         catalog: Value::Null,
+        oc_domains: Vec::new(),
         subscriptions,
         default_node: current.to_owned(),
         isp_source: string(&group.extra["SubChildItems"])?.to_owned(),
@@ -373,7 +378,8 @@ pub fn refresh_catalog(snapshot: &mut Snapshot) -> Result<()> {
     if !available.iter().any(|p| p["id"] == snapshot.default_node) {
         return Err("默认节点不在当前订阅中，请检查 defaultNode".into());
     }
-    let (rules, apps) = describe(&snapshot.template)?;
+    let (rules, apps) = routes::describe(&snapshot.template)?;
+    let archives = routes::archive(&snapshot.routing_archive);
     let count: usize = snapshot
         .routing_archive
         .iter()
@@ -381,7 +387,7 @@ pub fn refresh_catalog(snapshot: &mut Snapshot) -> Result<()> {
         .map(Vec::len)
         .sum();
     snapshot.catalog = json!({"nodes":available,"groups":groups,"defaultNode":snapshot.default_node,
-        "isp":paths,"rules":rules,"routes":snapshot.routing_archive.len(),"ruleCount":count,"apps":apps});
+        "isp":paths,"rules":rules,"archives":archives,"routes":snapshot.routing_archive.len(),"ruleCount":count,"apps":apps});
     Ok(())
 }
 
@@ -538,64 +544,6 @@ fn template(dir: &Path, core: &Value, landing: &Value) -> Result<Value> {
     }))
 }
 
-fn describe(t: &Value) -> Result<(Vec<Value>, Vec<String>)> {
-    let mut list = Vec::new();
-    let mut apps = Vec::new();
-    let mut resolved = false;
-    for r in array(&t["route"]["rules"])? {
-        let target = match r["outbound"].as_str() {
-            Some("proxy") => "normal",
-            Some("direct") => "direct",
-            Some("isp") => "isp",
-            _ if r["action"] == "reject" => "block",
-            _ => {
-                if r["action"] == "resolve" {
-                    resolved = true;
-                }
-                continue;
-            }
-        };
-        if r["ip_is_private"] == true {
-            list.push(json!({"target":target,"kind":"私有地址","values":[if resolved {"解析后"} else {"解析前"}]}));
-        }
-        for (key, kind) in [
-            ("inbound", "入口"),
-            ("process_path", "进程路径"),
-            ("domain", "完整域名"),
-            ("domain_suffix", "域名后缀"),
-            ("domain_keyword", "域名关键词"),
-            ("domain_regex", "域名正则"),
-            ("rule_set", "规则集"),
-            ("ip_cidr", "IP 网段"),
-            ("network", "网络协议"),
-            ("port", "目标端口"),
-        ] {
-            if let Some(values) = r.get(key) {
-                let items = values
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or_else(|| std::slice::from_ref(values));
-                let values: Vec<String> = items
-                    .iter()
-                    .map(|item| match item {
-                        Value::String(s) => Ok(s.clone()),
-                        Value::Number(n) => Ok(n.to_string()),
-                        _ => Err(LAYOUT),
-                    })
-                    .collect::<std::result::Result<_, _>>()?;
-                if key == "process_path" {
-                    if target != "isp" {
-                        return Err(LAYOUT.into());
-                    }
-                    apps.extend(values.iter().cloned());
-                }
-                list.push(json!({"kind":kind,"values":values,"target":target}));
-            }
-        }
-    }
-    Ok((list, apps))
-}
-
 fn action(target: &str) -> Result<Value> {
     match target {
         "normal" => Ok(json!({"outbound":"proxy"})),
@@ -605,7 +553,10 @@ fn action(target: &str) -> Result<Value> {
         _ => Err("请选择有效的分流出口".into()),
     }
 }
-fn pattern(path: &str) -> Result<String> {
+pub(super) const BROWSERS: &str =
+    r"(?i)(^|\\)(chrome|msedge|firefox|brave|vivaldi|opera|arc|zen|waterfox|chromium)\.exe$";
+
+pub(super) fn pattern(path: &str) -> Result<String> {
     let raw = path.trim().replace('/', "\\");
     let invalid = || "应用规则需要 exe 文件名或完整 Windows 路径".to_owned();
     if raw.len() > 2048
@@ -632,7 +583,7 @@ fn pattern(path: &str) -> Result<String> {
     }
 }
 
-fn suffix(value: &str) -> Result<String> {
+pub(super) fn suffix(value: &str) -> Result<String> {
     let domain = value
         .trim()
         .trim_start_matches('.')
@@ -766,6 +717,12 @@ fn normal_rules(
                 let mut route = action(&domain.target)?;
                 route["inbound"] = json!(["normal"]);
                 route[field] = json!([domain.suffix]);
+                if plan.tun {
+                    let mut browser = route.clone();
+                    browser["inbound"] = json!(["app-tun", "wininet"]);
+                    browser["process_path_regex"] = json!([BROWSERS]);
+                    routes.push(browser);
+                }
                 routes.push(route);
                 // An IP range is a destination predicate, not a DNS response
                 // filter. Adding it to the resolver could trigger extra queries.
@@ -873,6 +830,15 @@ pub fn compile(snapshot: &Snapshot, plan: &Plan) -> Result<Value> {
         .ok_or(LAYOUT)?
         .clone();
     let (mut custom, dns_custom) = normal_rules(plan, &direct_dns, &config["dns"]["final"])?;
+    // Anchor user exceptions before changing imported groups. Editing or
+    // disabling every ISP suffix must not move user DNS behind the old list.
+    let dns_rules = config["dns"]["rules"].as_array_mut().ok_or(LAYOUT)?;
+    let pos = dns_rules
+        .iter()
+        .position(|r| r.get("domain_suffix").is_some() && r["server"] != direct_dns)
+        .unwrap_or(dns_rules.len());
+    dns_rules.splice(pos..pos, dns_custom);
+    routes::apply(&mut config, plan)?;
     let mut matches = Vec::new();
     let mut unique = HashSet::new();
     for app in &plan.apps {
@@ -888,14 +854,14 @@ pub fn compile(snapshot: &Snapshot, plan: &Plan) -> Result<Value> {
     if plan.tun {
         // Bypass BEFORE sniff/hijack/UDP 443 policies. A non-selected program
         // should not inherit the VPN user's public proxy or DNS rules.
-        if !matches.is_empty() {
-            rules.push(json!({"type":"logical","mode":"and","rules":[
-                {"inbound":["app-tun"]},{"process_path_regex":matches,"invert":true}
-            ],"outbound":"direct"}));
-        } else {
-            rules.push(json!({"inbound":["app-tun"],"outbound":"direct"}));
-        }
-        custom.push(json!({"inbound":["app-tun"],"outbound":"direct"}));
+        matches.push(BROWSERS.to_owned());
+        rules.push(json!({"type":"logical","mode":"and","rules":[
+            {"inbound":["app-tun"]},{"process_path_regex":matches,"invert":true}
+        ],"outbound":"direct"}));
+        // Browsers continue into the imported domestic / overseas rules.
+        custom.push(json!({"type":"logical","mode":"and","rules":[
+            {"inbound":["app-tun"]},{"process_path_regex":[BROWSERS],"invert":true}
+        ],"outbound":"direct"}));
     }
     let mut inserted = false;
     for rule in array(&config["route"]["rules"])? {
@@ -916,11 +882,6 @@ pub fn compile(snapshot: &Snapshot, plan: &Plan) -> Result<Value> {
         config["route"]["find_process"] = json!(true);
     }
     let dns_rules = config["dns"]["rules"].as_array_mut().ok_or(LAYOUT)?;
-    let pos = dns_rules
-        .iter()
-        .position(|r| r.get("domain_suffix").is_some() && r["server"] != direct_dns)
-        .unwrap_or(dns_rules.len());
-    dns_rules.splice(pos..pos, dns_custom);
     let mut servers: Vec<_> = out
         .iter()
         .filter_map(|o| o["server"].as_str())
@@ -977,6 +938,70 @@ mod tests {
         })).unwrap();
         refresh_catalog(&mut data).unwrap();
         data
+    }
+
+    #[test]
+    fn editable_rules_preserve_order_dns_and_private_guards() {
+        let mut s = profile();
+        let r = s.template["route"]["rules"].as_array_mut().unwrap();
+        r.push(json!({"domain_keyword":["*.old.invalid","old.invalid"],"rule_set":["geosite-google"],"outbound":"proxy"}));
+        let ips = json!({"ip_cidr":["192.0.2.1","192.0.2.2"],"outbound":"direct"});
+        r.extend([ips.clone(), json!({"action":"resolve"}), ips]);
+        let mut plan = Plan::default();
+        let before = compile(&s, &plan).unwrap();
+        materialize(&s, &mut plan).unwrap();
+        assert!(compile(&s, &plan).unwrap() == before);
+        let rows = plan.base_rules.as_mut().unwrap();
+        assert_eq!(rows.iter().filter(|r| r.kind == "ip").count(), 2);
+        rows.iter_mut().find(|r| r.kind == "suffix").unwrap().target = "direct".into();
+        rows.iter_mut().find(|r| r.kind == "ip").unwrap().target = "isp".into();
+        rows.iter_mut().find(|r| r.kind == "set").unwrap().enabled = false;
+        let edited = compile(&s, &plan).unwrap();
+        let r = edited["route"]["rules"].as_array().unwrap();
+        assert_eq!(
+            r.iter()
+                .filter(|r| r["ip_cidr"] == json!(["192.0.2.1"]) && r["outbound"] == "isp")
+                .count(),
+            2
+        );
+        assert_eq!(r.iter().filter(|r| r.get("rule_set").is_some()).count(), 0);
+        assert_eq!(
+            r.iter()
+                .filter(|r| r.get("domain_keyword").is_some())
+                .count(),
+            2
+        );
+        assert_eq!(
+            edited["dns"]["rules"][1],
+            json!({"server":"local","domain_suffix":["old.invalid"]})
+        );
+        assert_eq!(r[4]["inbound"][0], "fixed");
+        assert_eq!(r[5]["outbound"], "direct");
+        plan.base_rules
+            .as_mut()
+            .unwrap()
+            .retain(|r| r.kind != "suffix" && r.value != "192.0.2.1");
+        let deleted = compile(&s, &plan).unwrap();
+        let remaining: Vec<_> = deleted["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.get("ip_cidr"))
+            .collect();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|v| v[0] == "192.0.2.2"));
+        // The bootstrap entry belongs to proxy hostnames, not to this suffix.
+        assert_eq!(deleted["dns"]["rules"], json!([before["dns"]["rules"][0]]));
+        assert!(deleted["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r.get("domain_suffix").is_none()));
+        plan.base_rules
+            .as_mut()
+            .unwrap()
+            .retain(|r| r.kind != "fixed");
+        assert!(compile(&s, &plan).is_err());
     }
 
     #[test]
@@ -1056,13 +1081,16 @@ mod tests {
         assert_eq!(r[0]["outbound"], "direct");
         assert_eq!(r[5]["inbound"][0], "fixed");
         assert_eq!(r[6]["action"], "reject");
-        assert_eq!(r[6]["inbound"], json!(["normal"]));
-        assert_eq!(r[7]["outbound"], "proxy");
-        assert_eq!(r[8]["outbound"], "direct");
-        assert_eq!(r[8]["inbound"], json!(["app-tun"]));
-        assert_eq!(r[9]["outbound"], "isp");
+        assert_eq!(r[6]["inbound"], json!(["app-tun", "wininet"]));
+        assert_eq!(r[6]["process_path_regex"], json!([BROWSERS]));
+        assert_eq!(r[7]["inbound"], json!(["normal"]));
+        assert_eq!(r[8]["outbound"], "proxy");
+        assert_eq!(r[9]["outbound"], "direct");
+        assert_eq!(r[9]["rules"][0]["inbound"], json!(["app-tun"]));
+        assert_eq!(r[9]["rules"][1]["process_path_regex"], json!([BROWSERS]));
+        assert_eq!(r[10]["outbound"], "isp");
         assert!(!r.to_string().contains("test.exe"));
-        let matcher = Regex::new(r[7]["process_path_regex"][0].as_str().unwrap()).unwrap();
+        let matcher = Regex::new(r[8]["process_path_regex"][0].as_str().unwrap()).unwrap();
         assert!(matcher.is_match(r"C:\Example\EXAMPLE.EXE"));
         assert!(!matcher.is_match(r"C:\Example\notexample.exe"));
         assert_eq!(cfg["dns"]["rules"][1]["action"], "reject");

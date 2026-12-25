@@ -518,7 +518,7 @@ pub fn handle(
                 system::source().ok_or("未找到运行中的 v2rayN，请手动选择原程序")?
             };
             let source = storage::prepare(&origin, &dir)?;
-            let defaults = storage::initial(&source);
+            let defaults = storage::initial(&source)?;
             let config = compile(&source, &defaults)?;
             runtime::check(&storage::exe(&dir), &config)?;
             storage::commit(&dir, &source, &defaults)?;
@@ -876,7 +876,7 @@ mod tests {
         } else {
             fs::create_dir(&dir).map_err(|_| "Use a new, empty staging directory")?;
             let source = storage::prepare(&system::source().ok_or(NO_SOURCE)?, &dir)?;
-            let plan = storage::initial(&source);
+            let plan = storage::initial(&source)?;
             storage::commit(&dir, &source, &plan)?;
             (source, plan)
         };

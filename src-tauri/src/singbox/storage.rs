@@ -61,15 +61,38 @@ pub fn save<T: Serialize>(path: &Path, data: &T) -> Result<(), String> {
     replace(path, &out)
 }
 
+fn office_domains(root: &Path) -> Result<Vec<String>, String> {
+    const INVALID: &str = "请检查 oc-domains.local.json，填写公司域名后缀数组";
+    let file = root.join("oc-domains.local.json");
+    if !file.try_exists().map_err(|_| INVALID)? {
+        return Ok(Vec::new());
+    }
+    let names: Vec<String> = read(&file)?;
+    if names.len() > 256 {
+        return Err(INVALID.into());
+    }
+    names
+        .iter()
+        .map(|name| {
+            import::suffix(name)
+                .ok()
+                .filter(|s| s.contains('.'))
+                .ok_or_else(|| INVALID.into())
+        })
+        .collect()
+}
+
 pub fn load(root: &Path) -> Result<(Snapshot, Plan), String> {
     let mut source: Snapshot = read(&root.join(PROFILE))?;
+    source.oc_domains = office_domains(root)?;
     import::refresh_catalog(&mut source)?;
     let mut plan: Plan = read(&root.join(PLAN))?;
+    import::materialize(&source, &mut plan)?;
     super::system::normalize(&mut plan)?;
     Ok((source, plan))
 }
 
-pub fn initial(source: &Snapshot) -> Plan {
+pub fn initial(source: &Snapshot) -> Result<Plan, String> {
     let mut plan = Plan {
         bypass: Some(super::system::default_bypass()),
         ..Plan::default()
@@ -96,7 +119,8 @@ pub fn initial(source: &Snapshot) -> Plan {
             });
         }
     }
-    plan
+    import::materialize(source, &mut plan)?;
+    Ok(plan)
 }
 
 pub fn prepare(dir: &Path, root: &Path) -> Result<Snapshot, String> {
@@ -108,6 +132,7 @@ pub fn prepare(dir: &Path, root: &Path) -> Result<Snapshot, String> {
         check_local_file(&dir.join(name))?;
     }
     let mut source = import::read(dir)?;
+    source.oc_domains = office_domains(root)?;
     let base = dir.join("bin/sing_box");
     runtime::verify(&base.join("sing-box.exe"))?;
     let exe = exe(root);
