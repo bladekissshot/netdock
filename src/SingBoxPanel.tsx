@@ -2,13 +2,13 @@ import { useEffect, useRef, useState } from 'react'
 import { Activity, ArrowUp, Check, ChevronRight, CircleAlert, FileCheck2, FolderOpen, Globe2, Import, Network, Play, Plus, RefreshCw, Search, ShieldAlert, Square, Trash2 } from 'lucide-react'
 import { box, chooseExe, type Action, type BoxView, type Catalog, type Subscription, type Plan, type Target } from './singbox'
 import { SubscriptionPanel } from './SubscriptionPanel'
-import { RouteRules } from './RouteRules'
+import { RouteRules, RuleDialog } from './RouteRules'
 import { Mark } from './Mark'
 import { clock } from './model'
 import './singbox.css'
 
 const targets: Record<Target, string> = { normal: '机场', isp: '固定 ISP', direct: '直连', block: '阻止' }
-const panels = { nodes: '服务器', subs: '订阅分组', rules: '路由设置', system: '系统代理', apps: '应用 TUN', settings: '更多设置' }
+const panels = { overview: '分流概览', apps: '应用白名单', rules: '路由规则', nodes: '节点', subs: '订阅', settings: '高级' }
 type Panel = keyof typeof panels
 type Lane = 'normal' | 'isp'
 type Confirm = 'start' | 'stop' | 'choose' | 'import' | 'refresh' | 'reload'
@@ -26,6 +26,19 @@ const complete: Partial<Record<Action, string>> = {
   reload: '已重新加载磁盘配置', refresh: '订阅更新完成',
 }
 
+const ipv6Modes = { auto: '自动检测', native: '原生双栈', ipv4: '双栈域名仅用 IPv4' }
+function Ipv6Status({ health }: { health: NonNullable<BoxView['ipv6']> }) {
+  const label = {
+    checking: 'IPv6 检测中', healthy: 'IPv6 正常', suspect: 'IPv6 异常 · 复核中 ' + health.streak + '/3',
+    degraded: 'IPv6 异常', recovering: 'IPv6 恢复确认中 ' + health.streak + '/2',
+    unknown: 'IPv6 检测结果不足', forced: '手动模式',
+  }[health.status]
+  return <div className={'sb-ipv6' + (health.fallback ? ' fallback' : '')} role="status">
+    <Network size={15}/><strong>{label}{health.fallback && ' · 已切换到 IPv4'}</strong>
+    {health.at > 0 && <><span>直连成功　IPv4 {health.v4}/3　IPv6 {health.v6}/3</span><time>{clock(health.at)}</time></>}
+  </div>
+}
+
 function selection(catalog: Catalog, plan: Plan) {
   const node = catalog.nodes.find(n => n.id === (plan.node || catalog.defaultNode))
   const isp = catalog.isp.find(n => n.id === plan.isp)
@@ -38,10 +51,12 @@ function selection(catalog: Catalog, plan: Plan) {
 
 function validation(plan: Plan) {
   if (![plan.port, plan.ispPort].every(p => Number.isInteger(p) && p > 0 && p <= 65535))
-    return '请在更多设置中填写 1 至 65535 之间的端口。'
+    return '请在高级设置中填写 1 至 65535 之间的端口。'
   if (plan.port === plan.ispPort) return '常规入口和 ISP 入口不能使用同一个端口。'
   if (plan.tun && !plan.apps.length) return '启用应用 TUN 时，至少需要添加一条进程规则。'
   if (plan.apps.some(rule => !rule.path.trim())) return '请填写应用 TUN 中的空白进程，或删除该行。'
+  if (plan.apps.some(rule => /(^|[\\/])steam(webhelper|service)?\.exe$/i.test(rule.path.trim())))
+    return 'Steam 已内置分流。请删除重复的进程规则，保留下载直连。'
   if (plan.domains.some(rule => !rule.suffix.trim())) return '请填写域名分流中的空白域名，或删除该行。'
   return ''
 }
@@ -60,12 +75,69 @@ function Modes({ draft, update, open }: {draft:Plan;update:Update;open:(panel:Pa
         <option value="clear">清除系统代理</option>
       </select>
     </label>
-    <label>路由模式
+    <label>{draft.tun ? '常规入口模式' : '路由模式'}
       <select value={draft.routeMode} onChange={e => update({routeMode:e.target.value as Plan['routeMode']})}>
         {Object.entries(modes).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
       </select>
     </label>
-    <button className="link" onClick={() => open('apps')}>TUN {draft.tun ? '已启用' : '关闭'}<ChevronRight size={13}/></button>
+    <button className="link" onClick={() => open('apps')}>TUN {draft.tun ? '白名单' : '关闭'}<ChevronRight size={13}/></button>
+  </div>
+}
+
+function Overview({draft, catalog, sites, update, open}:{
+  draft:Plan; catalog:Catalog; sites:string[]; update:Update; open:(panel:Panel)=>void
+}) {
+  const [add,setAdd] = useState(false)
+  const selected = selection(catalog,draft)
+  const pinned = draft.domains.filter(r=>r.enabled && r.target==='isp' && ['full','suffix'].includes(r.kind))
+  const personal = pinned.filter(r=>!sites.some(d=>r.suffix===d || r.suffix.endsWith('.'+d)))
+  const rows = [
+    ['isp','账号网站','固定 ISP','ChatGPT、Gemini、漫画柜','rules'],
+    ['proxy','普通外网','机场 Proxy',selected.normal,'nodes'],
+    ['direct','中国大陆','直连','大陆域名和 IP','rules'],
+    ['office','公司网络','OpenConnect','跟随 OC 路由','settings'],
+  ] as const
+  return <div className="sb-overview">
+    <div className="sb-row"><h3>浏览器分流</h3>
+      <button className="link" onClick={()=>open('settings')}>{draft.tun ? '白名单模式' : proxyMode(draft)}<ChevronRight size={14}/></button>
+    </div>
+    {!draft.tun && <div className="sb-message">应用白名单已关闭。{draft.systemProxy ? '系统代理按'+modes[draft.routeMode]+'运行。' : '仅显式代理生效。'}</div>}
+    <div className="sb-policy">
+      {rows.map(([key,label,exit,detail,panel])=><button key={key} className={'sb-policy-row sb-via-'+key} onClick={()=>open(panel)}>
+        <span>{label}</span><b>{exit}</b><small title={detail}>{detail}</small><ChevronRight size={15}/>
+      </button>)}
+    </div>
+    <div className="sb-row sb-section"><h3>固定 ISP 网站</h3>
+      <button className="link" onClick={()=>setAdd(true)}><Plus size={15}/>添加网站</button>
+    </div>
+    <div className="sb-tags">
+      {['chatgpt.com','gemini.google.com','manhuagui.com'].map(s=><span key={s}>{s}</span>)}
+      {personal.map(d=><button key={d.kind+d.suffix} title="编辑路由规则" onClick={()=>open('rules')}>{d.suffix}</button>)}
+    </div>
+    <details className="sb-site-list"><summary>查看全部域名 · {sites.length+pinned.length}</summary>
+      <div className="sb-tags">{sites.map(s=><span key={s}>{s}</span>)}
+        {pinned.map(d=><button key={d.kind+d.suffix} onClick={()=>open('rules')}>{d.suffix} · {d.kind==='full'?'完整':'后缀'}</button>)}
+      </div>
+    </details>
+    <div className="sb-row sb-section"><h3>应用白名单</h3>
+      <button className="link" onClick={()=>open('apps')}>{draft.tun ? draft.apps.length+' 条规则' : '未开启'}<ChevronRight size={14}/></button>
+    </div>
+    {draft.tun && <div className="sb-app-summary">
+      {draft.codexIsp ? <span>Codex 订阅 · Skydive <b>固定 ISP</b></span> : draft.codexApi ? <span>Codex 公司 API <b>OC / Proxy</b></span> : null}
+      <SteamPolicy/>
+      <span>未选中应用 <b>直连</b></span>
+    </div>}
+    {add && <RuleDialog ispSite close={()=>setAdd(false)} accept={batch=>{
+      const keys = new Set(draft.domains.filter(d=>d.enabled).map(d=>d.kind+' '+d.suffix))
+      for (const d of batch) {
+        const key=d.kind+' '+d.suffix
+        if (sites.some(s=>s===d.suffix || d.suffix.endsWith('.'+s))) throw new Error(d.suffix+' 已使用固定 ISP')
+        if (keys.has(key)) throw new Error(d.suffix+' 已有规则，请在路由规则中编辑')
+        keys.add(key)
+      }
+      update({domains:[...batch,...draft.domains]})
+      setAdd(false)
+    }}/>}
   </div>
 }
 
@@ -106,7 +178,7 @@ function Routes({ catalog, draft, update, running, create, refresh }: {
     {normal ? <div className="sb-group-strip">
       {['', ...catalog.groups].map((name,i) => <button key={i} title={name || '全部服务器'} aria-pressed={group === name}
         onClick={() => setGroup(name)}><span>{name || '全部'}</span><small>{name ? nodes.filter(n=>n.group===name).length : nodes.length}</small></button>)}
-    </div> : <p>前置服务器负责到达同一静态 ISP。选择「自动优选」可按整条代理链的延迟选线。</p>}
+    </div> : null}
     <div className="sb-list" ref={list} role="group" aria-label={normal ? '机场服务器' : 'ISP 前置线路'}>
       <div className="sb-node sb-colhead"><span>#</span><span>服务器别名</span><span>{normal ? '协议' : '类型'}</span><span>{normal ? '订阅分组' : '落地'}</span><span>状态</span></div>
       {!normal && <button className="sb-node" aria-pressed={!chosen} onClick={() => change('')}>
@@ -122,10 +194,14 @@ function Routes({ catalog, draft, update, running, create, refresh }: {
       </button>)}
       {!results.length && <p className="sb-none">没有匹配的服务器，请检查筛选或更新订阅。</p>}
     </div>
-    <div className="sb-row sb-help"><small>共 {results.length} 条 · 单击选择，{running ? '应用并重启' : '启动代理'}后生效</small>
+    <div className="sb-row sb-help"><small>共 {results.length} 条</small>
       {normal && draft.node && <button className="link" onClick={() => change('')}>恢复默认节点</button>}
     </div>
   </>
+}
+
+function SteamPolicy() {
+  return <span>Steam <b>商店、社区、好友走 Proxy · 下载直连</b></span>
 }
 
 function AppRules({ draft, update, pick }: {draft: Plan; update: Update; pick: () => void}) {
@@ -136,33 +212,28 @@ function AppRules({ draft, update, pick }: {draft: Plan; update: Update; pick: (
       <button className="link" onClick={pick}><FolderOpen size={15}/>选择 EXE</button>
       <button className="secondary" onClick={() => update({apps:[...items, {path:'',target:'normal'}]})}><Plus size={15}/>添加进程</button>
     </div>
-    {items.map(({ path, target }, i) => <div className="sb-edit-line" key={i}>
+    {items.map(({ path, target }, i) => (draft.codexIsp || draft.codexApi) && /^(codex|chatgpt)\.exe$/i.test(path)
+      ? <div key={i} className="sb-managed-app"><b>{path}</b><span>跟随 Codex</span><b>{targets[target]}</b></div>
+      : <div className="sb-edit-line" key={i}>
       <input aria-label={'应用进程'+(i+1)} spellCheck={false} autoComplete="off" placeholder="codex.exe 或完整路径"
         className="sb-path" title={path} value={path} onChange={e => update({apps:items.map((a,j)=>i===j?{...a,path:e.target.value}:a)})}/>
       <select aria-label={'第 '+(i+1)+' 条规则的出口'} value={target}
         onChange={e => update({apps:items.map((a,j)=>i===j?{...a,target:e.target.value as Target}:a)})}>
         {Object.entries(targets).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
       </select>
-      <button className="icon" title="上移" disabled={i===0} onClick={() => {
+      <button className="icon" title="上移" disabled={i===0 || ((draft.codexIsp || draft.codexApi) && i===2)} onClick={() => {
         const next = items.slice()
         next.splice(i-1,0,...next.splice(i,1))
         update({apps:next})
       }}><ArrowUp size={15}/></button>
       <button className="icon" title="删除" onClick={() => update({apps:items.filter((_,j)=>i!==j)})}><Trash2 size={15}/></button>
     </div>)}
-    <p>进程名匹配所有同名程序。子进程需要单独添加，完整路径的优先级可上移。</p>
   </div>
 }
 
 function SystemProxy({draft,update}:{draft:Plan;update:Update}){
   const exceptions = draft.bypass.split(/[;；,，\r\n]/).filter(s=>s.trim()).length
   return <div className="sb-proxy">
-    <h3>系统代理设置</h3>
-    <p>选择上方「自动配置系统代理」，使用 Windows 代理的浏览器和应用将连接到 127.0.0.1:{draft.port}。常用组合是自动配置系统代理 + 规则分流。</p>
-    <div className="sb-row">
-      <button className="secondary" onClick={()=>update({systemProxy:true,clearProxy:false,routeMode:'rule'})}>自动配置 + 规则分流</button>
-      <button className="secondary" onClick={()=>update({systemProxy:true,clearProxy:false,routeMode:'global'})}>自动配置 + 全局代理</button>
-    </div>
     <div className="sb-editor">
       <div className="sb-row"><h3>绕过系统代理的地址 · {exceptions}</h3>
         <button className="link" onClick={()=>{
@@ -173,31 +244,6 @@ function SystemProxy({draft,update}:{draft:Plan;update:Update}){
       <textarea aria-label="绕过系统代理的地址" rows={7} spellCheck={false}
         placeholder="localhost;127.*;*.example.com;example.com" value={draft.bypass}
         onChange={e=>update({bypass:e.target.value})}/>
-      <p>用分号或换行分隔。要同时绕过主域名和子域名，可填写 example.com;*.example.com。这里的地址由 Windows 直接连接，全局代理也会绕过。显式代理和 TUN 不受此列表控制。</p>
-      {!draft.systemProxy && <div className="sb-message">当前选择「{proxyMode(draft)}」，例外列表将在自动配置系统代理时生效。</div>}
-    </div>
-  </div>
-}
-
-function ImportedRules({ catalog }: { catalog: Catalog }) {
-  const [filter, setFilter] = useState('')
-  const query = filter.trim().toLowerCase()
-  return <div className="sb-original">
-    <div className="sb-row"><h3>导入规则 · 只读</h3><small>{catalog.routes} 套方案 · 共 {catalog.ruleCount} 条</small></div>
-    <p>以下为导入时使用的规则。进程匹配以「应用 TUN」中的设置为准。</p>
-    <label className="sb-search"><Search size={15}/><input type="search" aria-label="查找导入规则" value={filter} onChange={e => setFilter(e.target.value)} placeholder="查找域名、网段或出口"/></label>
-    <div className="sb-rules">
-      {catalog.rules.map((rule, i) => {
-        const label = targets[rule.target as Target] ?? rule.target
-        const full = !query || (rule.kind + label).toLowerCase().includes(query)
-        const found = full ? rule.values : rule.values.filter(s => s.toLowerCase().includes(query))
-        if (!full && !found.length) return null
-        return <details key={i} open={!!query}>
-          <summary><b>{i + 1}. {rule.kind}</b><small>{found.length} 项</small><span>{label}</span></summary>
-          <div>{found.map((s, index) => <small key={index}>{s}</small>)}</div>
-        </details>
-      })}
-      <p className="sb-none">没有匹配的规则</p>
     </div>
   </div>
 }
@@ -223,7 +269,6 @@ function Source({ found, request }: { found: boolean; request: (action: 'import'
 function Settings({ view, draft, update }: { view: BoxView; draft: Plan; update: Update }) {
   return <>
     <h3>本地监听端口</h3>
-    <p>与原代理并行测试时，选择「不改变系统代理」、关闭应用 TUN，并使用空闲端口。</p>
     <div className="sb-ports">
       {(['port', 'ispPort'] as const).map(key => <label key={key}>{key === 'port' ? '常规入口' : '固定 ISP 入口'}
         <span>127.0.0.1<input type="number" min={1} max={65535} value={draft[key] || ''}
@@ -268,6 +313,7 @@ function ConfirmDialog({ action, view, draft, cancel, submit }: {
         <span>系统代理</span><b>{proxyMode(draft)}</b>
         <span>路由模式</span><b>{modes[draft.routeMode]}</b>
         <span>应用 TUN</span><b>{draft.tun ? '开启 · ' + draft.apps.length + ' 条进程规则' : '关闭'}</b>
+        {draft.tun && <><span>IPv6 直连</span><b>{ipv6Modes[draft.ipv6Mode]}</b></>}
       </div>
       {view.running && <p>重启将中断此代理上的现有连接。</p>}
       {(draft.systemProxy || draft.clearProxy) && <p>将修改当前用户的 Windows 代理设置。请先退出其他系统代理客户端。</p>}
@@ -294,7 +340,7 @@ export function SingBox({ record }: { record: (message: string) => void }) {
   const [view, setView] = useState<BoxView>()
   const [draft, setDraft] = useState<Plan>()
   const [busy, setBusy] = useState<Action | 'pick' | null>('view')
-  const [panel, setPanel] = useState<Panel>('nodes')
+  const [panel, setPanel] = useState<Panel>('overview')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [stale, setStale] = useState(false)
@@ -349,7 +395,7 @@ export function SingBox({ record }: { record: (message: string) => void }) {
         setRevision(n=>n+1)
       }
       if (!draft || load || action === 'save' || action === 'start') setDraft(next.plan)
-      if (load) setPanel('nodes')
+      if (load) setPanel('overview')
       setNotice(next.notice || complete[action] || '')
       if (complete[action]) record('sing-box · ' + complete[action])
     } catch (reason) {
@@ -433,39 +479,23 @@ export function SingBox({ record }: { record: (message: string) => void }) {
         <small>{view?.version && 'v' + view.version}{catalog && ' · ' + catalog.groups.length + ' 组 · ' + catalog.nodes.length + ' 个节点'}</small>
       </div>
       {view && (catalog || view.autoConnect) && <button className="sb-auto" role="switch" aria-checked={view.autoConnect}
-        title="下次打开 NetDock 时，自动配置系统代理、使用规则分流和最后保存的节点。开关立即保存。"
+        title="下次打开 NetDock 时，沿用上次保存的节点、系统代理和分流设置。开关立即保存。"
         disabled={disabled} onClick={() => request(view.autoConnect ? 'disableStartup' : 'enableStartup')}>
-        启动时自动连接<span className="switch"/>
+        自动连接<span className="switch"/>
       </button>}
       <button className="icon" aria-label="刷新托管状态" disabled={!!busy} onClick={() => request(view ? 'status' : 'view')}><RefreshCw size={16}/></button>
       {view?.running && <>
-        <button className="secondary" title="通过两个入口访问 Google 204 和 Cloudflare Trace，对比公网出口" disabled={disabled || stale} onClick={() => request('test')}><Activity size={15}/><span>测试<span className="sb-full-label">连通与</span>出口</span></button>
+        <button className="secondary" title="通过两个入口访问 Google 204 和 Cloudflare Trace，对比公网出口" disabled={disabled || stale} onClick={() => request('test')}><Activity size={15}/>测试出口</button>
         <button className="secondary sb-stop" disabled={disabled} onClick={() => setConfirm('stop')}><Square size={13}/>停止</button>
       </>}
     </div>
-    {active && <div className="sb-active">
-      <span>常规 <b>127.0.0.1:{active.port}</b></span><span>ISP <b>127.0.0.1:{active.ispPort}</b></span>
-      <span><b>{proxyMode(active)} · {modes[active.routeMode]}</b></span><span>TUN <b>{active.tun ? '开' : '关'}</b></span>
-    </div>}
-    {active && view && <div className="sb-google" role="status">
-      <span>www.google.com</span>
-      {view.google ? <>
-        <b className={view.google.httpsMs !== null ? 'sb-live' : 'sb-risk'}>
-          {view.google.httpsMs !== null ? '代理可达 · ' + view.google.httpsMs + ' ms' : '代理 HTTPS 未响应'}
-        </b>
-        <span title="ICMP 按 Windows 路由发送，可能不经过代理">Ping {view.google.ping ? '成功' : '未响应'}</span>
-        {view.google.at > 0 && <time>{clock(view.google.at)}</time>}
-      </> : <span>正在检测 Ping 和代理 HTTPS…</span>}
-      <button className="link" disabled={disabled || !view.google} onClick={() => request('ping')}>重新检测</button>
-    </div>}
     {busyLabel && <div className="sb-message" role="status">正在{busyLabel}…</div>}
+    {active?.tun && view?.ipv6 && <Ipv6Status health={view.ipv6}/>}
     {(error || notice) && <div className="sb-message" ref={feedback} role={error || view?.startupError ? 'alert' : 'status'}>{error || notice}</div>}
     {view?.readOnly && <p>开发模式仅显示状态。请在打包后的 NetDock 桌面应用中导入和启动。</p>}
     {view && draft && <fieldset disabled={disabled} aria-busy={!!busy}>
       {!catalog ? <Source found={view.sourceFound} request={action => request(action)}/> : <>
-        <Modes draft={draft} update={update} open={setPanel}/>
         {view.sourceFound && (draft.systemProxy || draft.clearProxy) && <div className="sb-message" role="alert">v2rayN 仍在运行。启动前请先退出 v2rayN，并行测试请选「不改变系统代理」。</div>}
-        {draft.routeMode !== 'rule' && panel === 'system' && <p className="sb-mode-note">常规入口{draft.routeMode === 'global' ? '的公网流量由机场代理，保留内置直连例外' : '直连并使用本机 DNS'}。固定 ISP 入口与应用 TUN 独立分流。</p>}
         <div className="sb-tabs" role="group" aria-label="代理方案">
           {(Object.keys(panels) as Panel[]).map(id => <button key={id} aria-pressed={panel === id} onClick={() => setPanel(id)}>{panels[id]}</button>)}
         </div>
@@ -474,33 +504,52 @@ export function SingBox({ record }: { record: (message: string) => void }) {
         {panel === 'subs' && <SubscriptionPanel revision={revision} createOnOpen={create} created={()=>setCreate(false)}
           onSave={(group,refresh)=>manageGroup(refresh?'editAndRefresh':'editGroup',group)}
           onRefresh={group=>manageGroup(group?'updateOne':'refresh',group)}/>}
-        {panel === 'system' && <SystemProxy draft={draft} update={update}/>}
+        {panel === 'overview' && <Overview draft={draft} catalog={catalog} sites={view.ispSites} update={update} open={setPanel}/>}
         {panel === 'rules' && <>
           {draft.routeMode !== 'rule' && <div className="sb-message">当前为{modes[draft.routeMode]}，常规入口不使用自定义规则。
             <button className="link" onClick={() => update({routeMode:'rule'})}>切回规则分流</button></div>}
-          <RouteRules rules={draft.domains} change={domains=>update({domains})}/>
-          <ImportedRules catalog={catalog}/>
+          <RouteRules ispSites={view.ispSites} plan={draft} catalog={catalog} update={update} openApps={() => setPanel('apps')}/>
         </>}
         {panel === 'apps' && <>
-          {draft.codexIsp && <div className="sb-message">Codex 专用策略已启用。Codex 和 ChatGPT 的公网流量优先使用固定 ISP，公司 API 保持直连。此策略优先于下方规则。</div>}
-          {draft.codexIsp && <button className="link" onClick={() => update({codexIsp:false})}>切回公司 API 后解除专用策略</button>}
-          <Toggle label="启动时启用应用 TUN" enabled={draft.tun} change={tun => update({ tun })}/>
-          <p>开启后由虚拟网卡接收连接，按下方进程分流。未命中的 TUN 流量直连。关闭后，仅进入本地代理的流量可能匹配进程规则。</p>
-          {draft.tun && <div role="alert" className="sb-message"><CircleAlert size={16}/>需管理员权限，可能改变办公 VPN 和 DNS 的路由。请先停用其他透明代理。</div>}
+          <Toggle label="启用 TUN 白名单" enabled={draft.tun} change={tun => update({ tun })}/>
+          {draft.tun && <div className="sb-app-summary"><span>浏览器 <b>按网站分流</b></span><SteamPolicy/><span>未选中应用 <b>直连</b></span></div>}
           <AppRules draft={draft} update={update} pick={pick}/>
         </>}
-        {panel === 'settings' && <Settings view={view} draft={draft} update={update}/>}
-      </>}
-      {(!catalog || panel === 'settings') && <>
-        <div className="sb-source">
-          <h3><FolderOpen size={16}/>本机配置文件</h3>
-          <p>直接编辑 profile.json 中的订阅、节点和内置路由，或修改 plan.json 中的线路选择、应用和域名规则。两份文件均为明文，请勿外传。编辑后从磁盘重新加载。订阅地址也可在「订阅分组」直接编辑。</p>
-          <div className="sb-row">
-            <button className="secondary" onClick={() => request('folder')}>打开配置目录</button>
-            <button className="secondary" disabled={view.running} onClick={() => setConfirm('reload')}>从磁盘重新加载</button>
+        {panel === 'settings' && <>
+          <Modes draft={draft} update={update} open={setPanel}/>
+          <div className="sb-ipv6-setting">
+            <label>IPv6 直连
+              <select disabled={!draft.tun} value={draft.ipv6Mode} onChange={e=>update({ipv6Mode:e.target.value as Plan['ipv6Mode']})}>
+                {Object.entries(ipv6Modes).map(([id,name])=><option key={id} value={id}>{name}</option>)}
+              </select>
+            </label>
+            <small>{!draft.tun ? '开启应用 TUN 后可用。' : draft.ipv6Mode === 'auto'
+              ? '连续 3 轮确认 IPv6 故障且 IPv4 可用时，公网双栈域名改用 IPv4。连续 2 轮恢复后自动切回。'
+              : draft.ipv6Mode === 'native' ? '保留原有 DNS 结果，停止自动检测。' : '仅对 TUN 普通 DNS 生效。保留内网和纯 IPv6 域名。'}</small>
           </div>
-        </div>
-        {catalog && <fieldset disabled={view.running}><Source found={view.sourceFound} request={setConfirm}/></fieldset>}
+          <details className="sb-fold"><summary>Windows 系统代理</summary>
+            {draft.systemProxy && <p>系统入口　{draft.tun?'127.0.0.2':'127.0.0.1'}:{draft.port}</p>}
+            <SystemProxy draft={draft} update={update}/>
+          </details>
+          <details className="sb-fold" open={!!portsBusy || selection(catalog,draft).insecure}><summary>本地端口与证书</summary>
+            <Settings view={view} draft={draft} update={update}/>
+          </details>
+          {active && <details className="sb-fold"><summary>连接诊断</summary>
+            <div className="sb-google" role="status">
+              <span>Google HTTPS</span>
+              <b>{view.google ? (view.google.httpsMs === null ? '未响应' : view.google.httpsMs+' ms') : '检测中…'}</b>
+              {view.google && <><span>Ping {view.google.ping ? '成功' : '未响应'}</span><time>{clock(view.google.at)}</time></>}
+              <button className="link" disabled={!view.google} onClick={()=>request('ping')}>重新检测</button>
+            </div>
+          </details>}
+          <details className="sb-fold"><summary>配置文件与导入</summary>
+            <div className="sb-row">
+              <button className="secondary" onClick={() => request('folder')}>打开配置目录</button>
+              <button className="secondary" disabled={view.running} onClick={() => setConfirm('reload')}>从磁盘重新加载</button>
+            </div>
+            <fieldset disabled={view.running}><Source found={view.sourceFound} request={setConfirm}/></fieldset>
+          </details>
+        </>}
       </>}
       {catalog &&
         <div className="sb-bar">
