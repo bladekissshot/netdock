@@ -19,6 +19,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use zeroize::Zeroizing;
 
+mod tools;
+
 type Bytes = Zeroizing<Vec<u8>>;
 type Result<T> = std::result::Result<T, String>;
 const LIMIT: u64 = 8 * 1024 * 1024;
@@ -55,6 +57,7 @@ const API_KEYS: &[&str] = &[
 ];
 
 pub struct Info {
+    pub tool_port: Option<u16>,
     pub mode: String,
     pub backup: bool,
     pub provider: String,
@@ -183,6 +186,7 @@ fn info(raw: &[u8], saved: Option<&Bytes>) -> Result<Info> {
     let has_api = prev.is_some();
     let (company_host, company_port) = current.or(prev).unwrap_or_default();
     Ok(Info {
+        tool_port: tools::port(&doc).ok().flatten(),
         mode: mode.to_owned(),
         provider: provider(&doc).unwrap_or_default().to_owned(),
         company_host,
@@ -214,13 +218,15 @@ fn render(doc: &DocumentMut, style: &[u8]) -> Result<Bytes> {
     Ok(out)
 }
 
-fn for_subscription(api: &[u8]) -> Result<Bytes> {
+fn for_subscription(api: &[u8], port: Option<u16>) -> Result<Bytes> {
     let mut doc = parse(api)?;
     company(&doc).ok_or(UNKNOWN)?;
+    tools::configure(&mut doc, None)?;
     for &key in API_KEYS {
         doc.remove(key);
     }
     doc["model_provider"] = value("openai");
+    tools::configure(&mut doc, port)?;
     render(&doc, api)
 }
 
@@ -232,18 +238,24 @@ fn with_common(target: &[u8], live: &[u8], baseline: &[u8]) -> Result<Bytes> {
     }
     let target_doc = parse(target)?;
     let mut doc = parse(live)?;
+    tools::configure(&mut doc, None)?;
     for &key in API_KEYS {
         doc.remove(key);
         if let Some((k, v)) = target_doc.as_table().get_key_value(key) {
             doc.as_table_mut().insert_formatted(k, v.clone());
         }
     }
+    tools::configure(&mut doc, tools::port(&target_doc)?)?;
     render(&doc, live)
 }
 
 fn managed(raw: &[u8]) -> Result<Bytes> {
     let mut doc = parse(raw)?;
+    let port = tools::port(&doc)?;
     doc.as_table_mut().retain(|k, _| API_KEYS.contains(&k));
+    if let Some(port) = port {
+        doc["netdock_checked_tool_port"] = value(i64::from(port));
+    }
     doc.set_trailing("");
     Ok(Zeroizing::new(doc.to_string().into_bytes()))
 }
@@ -303,7 +315,26 @@ fn replace(path: &Path, expected: Option<&Bytes>, bytes: &[u8]) -> Result<()> {
     result
 }
 
-pub fn switch(home: &Path, expected: &str, to_subscription: bool) -> Result<Change> {
+#[derive(Clone, Copy)]
+pub enum Target {
+    Subscription(u16),
+    Api(u16),
+}
+impl Target {
+    pub fn port(self) -> u16 {
+        match self {
+            Self::Subscription(port) | Self::Api(port) => port,
+        }
+    }
+}
+
+fn with_tool_port(raw: &[u8], port: Option<u16>) -> Result<Bytes> {
+    let mut doc = parse(raw)?;
+    tools::configure(&mut doc, port)?;
+    render(&doc, raw)
+}
+
+pub fn switch(home: &Path, expected: &str, target: Target) -> Result<Change> {
     let path = home.join("config.toml");
     let before = read(&path)?;
     let mut saved = backup(&path)?;
@@ -311,12 +342,19 @@ pub fn switch(home: &Path, expected: &str, to_subscription: bool) -> Result<Chan
     if current.revision != expected {
         return Err(CONFLICT.into());
     }
-    let after = match (current.mode.as_str(), to_subscription) {
-        ("api", true) => {
+    let after = match (current.mode.as_str(), target) {
+        ("api", Target::Subscription(port)) => {
             if saved.is_some() && !current.backup {
                 return Err("已有 netdock/api.toml 不是可用的公司 API 配置，请先核对该文件".into());
             }
-            let next = for_subscription(&before)?;
+            let next = for_subscription(&before, Some(port))?;
+            // A second round-trip must not save NetDock's temporary proxy as
+            // the user's original company environment.
+            let original = if current.tool_port.is_some() {
+                with_tool_port(&before, None)?
+            } else {
+                before.clone()
+            };
             let directory = home.join("netdock");
             if !directory.exists() {
                 fs::create_dir(&directory).map_err(|_| STORAGE)?;
@@ -324,15 +362,22 @@ pub fn switch(home: &Path, expected: &str, to_subscription: bool) -> Result<Chan
             if backup(&path)? != saved {
                 return Err(CONFLICT.into());
             }
-            replace(&directory.join("api.toml"), saved.as_ref(), &before)?;
-            saved = Some(before.clone());
+            replace(&directory.join("api.toml"), saved.as_ref(), &original)?;
+            saved = Some(original);
             next
         }
-        ("subscription", false) => {
+        ("subscription", Target::Api(port)) => {
             let original = saved.as_ref().filter(|_| current.backup).ok_or(NO_BACKUP)?;
-            with_common(original, &before, &for_subscription(original)?)?
+            let api = with_common(
+                original,
+                &before,
+                &for_subscription(original, current.tool_port)?,
+            )?;
+            with_tool_port(&api, Some(port))?
         }
-        ("api", false) | ("subscription", true) => before.clone(),
+        ("subscription", Target::Subscription(port)) | ("api", Target::Api(port)) => {
+            with_tool_port(&before, Some(port))?
+        }
         _ => return Err(UNKNOWN.into()),
     };
     if backup(&path)? != saved {
@@ -404,7 +449,16 @@ pinned = true
             Self(root)
         }
         fn change(&self, sub: bool) -> Change {
-            switch(&self.0, &inspect(&self.0).unwrap().revision, sub).unwrap()
+            switch(
+                &self.0,
+                &inspect(&self.0).unwrap().revision,
+                if sub {
+                    Target::Subscription(20809)
+                } else {
+                    Target::Api(20808)
+                },
+            )
+            .unwrap()
         }
         fn config(&self) -> PathBuf {
             self.0.join("config.toml")
@@ -450,9 +504,76 @@ pinned = true
         assert_eq!(fs::read(f.saved()).unwrap(), bytes);
         f.change(true).commit().unwrap();
         f.change(false).commit().unwrap();
-        assert_eq!(fs::read(f.config()).unwrap(), bytes);
+        let api = read(&f.config()).unwrap();
+        assert_eq!(inspect(&f.0).unwrap().tool_port, Some(20808));
+        assert_eq!(with_tool_port(&api, None).unwrap().as_slice(), bytes);
         f.change(true).rollback().unwrap();
-        assert_eq!(fs::read(f.config()).unwrap(), bytes);
+        assert_eq!(fs::read(f.config()).unwrap(), api.as_slice());
+        assert_eq!(fs::read(f.saved()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn tool_proxy_upgrades_an_existing_subscription_and_preserves_other_variables() {
+        let f = Fixture::new(
+            b"model_provider = 'openai'\n[shell_environment_policy.set]\nKEEP = 'yes'\n",
+        );
+        f.change(true).commit().unwrap();
+        let active = inspect(&f.0).unwrap();
+        assert_eq!(active.tool_port, Some(20809));
+        let doc = parse(&read(&f.config()).unwrap()).unwrap();
+        let vars = &doc["shell_environment_policy"]["set"];
+        assert_eq!(vars["HTTPS_PROXY"].as_str(), Some("http://127.0.0.1:20809"));
+        assert_eq!(vars["KEEP"].as_str(), Some("yes"));
+        let change = switch(&f.0, &active.revision, Target::Subscription(10809)).unwrap();
+        assert_eq!(inspect(&f.0).unwrap().tool_port, Some(10809));
+        change.rollback().unwrap();
+        assert_eq!(inspect(&f.0).unwrap().tool_port, Some(20809));
+    }
+
+    #[test]
+    fn api_return_removes_only_owned_vars_and_rejects_conflicting_edits() {
+        let f = Fixture::new(API.as_bytes());
+        f.change(true).commit().unwrap();
+        let mut doc = parse(&read(&f.config()).unwrap()).unwrap();
+        doc["shell_environment_policy"]["set"]["NEW"] = value("keep");
+        fs::write(f.config(), doc.to_string()).unwrap();
+        f.change(false).commit().unwrap();
+        let restored = parse(&read(&f.config()).unwrap()).unwrap();
+        let vars = restored["shell_environment_policy"]["set"]
+            .as_table_like()
+            .unwrap();
+        assert!(vars.get("NETDOCK_ISP_PORT").is_none());
+        assert_eq!(
+            vars.get("NETDOCK_PROXY_PORT").unwrap().as_str(),
+            Some("20808")
+        );
+        assert_eq!(
+            vars.get("HTTPS_PROXY").unwrap().as_str(),
+            Some("http://127.0.0.1:20808")
+        );
+        assert!(vars
+            .get("NO_PROXY")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .ends_with(",test.invalid"));
+        assert_eq!(vars.get("NEW").unwrap().as_str(), Some("keep"));
+        let change = f.change(true);
+        let mut edited = parse(&read(&f.config()).unwrap()).unwrap();
+        edited["shell_environment_policy"]["set"]["HTTP_PROXY"] = value("custom");
+        fs::write(f.config(), edited.to_string()).unwrap();
+        assert!(change.rollback().is_err());
+        assert_eq!(inspect(&f.0).unwrap().tool_port, None);
+        let f = Fixture::new(
+            format!("{API}\n[shell_environment_policy.set]\nhttps_proxy='mine'\n").as_bytes(),
+        );
+        assert!(switch(
+            &f.0,
+            &inspect(&f.0).unwrap().revision,
+            Target::Subscription(20809)
+        )
+        .is_err());
+        assert!(!f.saved().exists());
     }
 
     #[test]
@@ -484,7 +605,7 @@ pinned = true
         let f = Fixture::new(API.as_bytes());
         let rev = inspect(&f.0).unwrap().revision;
         fs::write(f.config(), format!("{API}\n# external change\n")).unwrap();
-        assert!(switch(&f.0, &rev, true).is_err());
+        assert!(switch(&f.0, &rev, Target::Subscription(20809)).is_err());
         assert!(!f.saved().exists());
         let change = f.change(true);
         fs::write(f.config(), "model_provider = 'unknown'\n").unwrap();
@@ -501,13 +622,13 @@ pinned = true
         let f = Fixture::new(API.as_bytes());
         let rev = inspect(&f.0).unwrap().revision;
         let writer = File::options().append(true).open(f.config()).unwrap();
-        assert!(switch(&f.0, &rev, true).is_err());
+        assert!(switch(&f.0, &rev, Target::Subscription(20809)).is_err());
         drop(writer);
         assert_eq!(fs::read_to_string(f.config()).unwrap(), API);
         assert_eq!(fs::read_to_string(f.saved()).unwrap(), API);
         fs::write(f.saved(), "# another file").unwrap();
         let rev = inspect(&f.0).unwrap().revision;
-        assert!(switch(&f.0, &rev, true).is_err());
+        assert!(switch(&f.0, &rev, Target::Subscription(20809)).is_err());
         assert_eq!(fs::read_to_string(f.config()).unwrap(), API);
         assert_eq!(fs::read_to_string(f.saved()).unwrap(), "# another file");
     }
@@ -516,7 +637,7 @@ pinned = true
     fn requires_api_backup_and_rejects_invalid_or_mixed_profiles() {
         let f = Fixture::new(b"model_provider = 'openai'\n");
         let info = inspect(&f.0).unwrap();
-        assert!(switch(&f.0, &info.revision, false).is_err());
+        assert!(switch(&f.0, &info.revision, Target::Api(20808)).is_err());
         fs::write(
             f.config(),
             "model_provider = 'openai'\nforced_login_method = 'api'\n",
@@ -535,11 +656,30 @@ pinned = true
             .or_else(|| std::env::var_os("USERPROFILE").map(|v| PathBuf::from(v).join(".codex")))
             .ok_or(INVALID)?;
         let path = root.join("config.toml");
-        let api = read(&path)?;
-        let candidate = for_subscription(&api)?;
+        let live = read(&path)?;
+        let saved = backup(&path)?;
+        let current = info(&live, saved.as_ref())?;
+        let api = if current.mode == "subscription" {
+            let original = saved.as_ref().ok_or(NO_BACKUP)?;
+            let merged = with_common(
+                original,
+                &live,
+                &for_subscription(original, current.tool_port)?,
+            )?;
+            with_tool_port(&merged, Some(20808))?
+        } else {
+            with_tool_port(&live, Some(20808))?
+        };
+        let office = info(&api, saved.as_ref())?;
+        let candidate = for_subscription(&api, Some(20809))?;
         if !subscription(&parse(&candidate)?)
-            || with_common(&api, &candidate, &for_subscription(&api)?)? != api
-            || read(&path)? != api
+            || office.mode != "api"
+            || office.tool_port != Some(20808)
+            || office.company_host != current.company_host
+            || tools::port(&parse(&candidate)?)? != Some(20809)
+            || with_common(&api, &candidate, &for_subscription(&api, Some(20809))?)? != api
+            || read(&path)? != live
+            || backup(&path)? != saved
         {
             return Err(CONFLICT.into());
         }

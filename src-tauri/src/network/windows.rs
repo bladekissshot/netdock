@@ -17,10 +17,10 @@ pub(super) enum InterfaceKey {
     Index(u32),
 }
 
-struct Table(NonNull<MIB_IF_TABLE2>);
+pub(crate) struct Table(NonNull<MIB_IF_TABLE2>);
 
 impl Table {
-    fn read() -> Option<Self> {
+    pub(crate) fn read() -> Option<Self> {
         let mut raw = std::ptr::null_mut();
         // On success Windows owns the layout and transfers an allocation for FreeMibTable.
         if unsafe { GetIfTable2(&mut raw) } != 0 {
@@ -29,7 +29,7 @@ impl Table {
         NonNull::new(raw).map(Self)
     }
 
-    fn rows(&self) -> &[MIB_IF_ROW2] {
+    pub(crate) fn rows(&self) -> &[MIB_IF_ROW2] {
         let table = self.0.as_ptr();
         // The binding has a one-element placeholder for the trailing C array. Use the
         // field's ABI offset and the OS-supplied row count while the allocation is live.

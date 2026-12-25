@@ -13,6 +13,8 @@ mod source;
 mod source;
 
 use source::InterfaceKey;
+#[cfg(windows)]
+pub(crate) use source::Table;
 
 #[cfg(windows)]
 pub(crate) fn vpn_active() -> Option<bool> {

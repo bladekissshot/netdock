@@ -15,7 +15,7 @@ use windows_sys::Win32::{
     NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp},
     Networking::{
         WinInet::*,
-        WinSock::{AF_INET, AF_INET6, AF_UNSPEC},
+        WinSock::{AF_INET, AF_INET6, AF_UNSPEC, MIB_IPPROTO_LOCAL},
     },
     System::{Diagnostics::ToolHelp::*, Threading::*},
 };
@@ -25,7 +25,18 @@ use winreg::{
     RegKey,
 };
 
+// Keep WinINet distinct from clients that explicitly opt into the regular
+// listener (including command-line tools launched by the Codex API profile).
+pub const MANAGED_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+
 pub fn busy(plan: &Plan, own: Option<&Plan>) -> bool {
+    if plan.tun
+        && plan.system_proxy
+        && !own.is_some_and(|a| a.tun && a.system_proxy && a.port == plan.port)
+        && TcpListener::bind((MANAGED_IP, plan.port)).is_err()
+    {
+        return true;
+    }
     [plan.port, plan.isp_port].into_iter().any(|p| {
         !own.is_some_and(|a| p == a.port || p == a.isp_port)
             && TcpListener::bind((Ipv4Addr::LOCALHOST, p)).is_err()
@@ -220,8 +231,13 @@ fn proxy_values(old: &Proxy, plan: &Plan) -> Result<Proxy, String> {
     if !plan.system_proxy || plan.clear_proxy {
         return Err("无效的系统代理模式".into());
     }
+    let ip = if plan.tun {
+        MANAGED_IP
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
     Ok(Proxy {
-        server: Some(format!("127.0.0.1:{}", plan.port)),
+        server: Some(format!("{ip}:{}", plan.port)),
         enabled: Some(1),
         bypass: Some(normalize_bypass(
             plan.bypass.as_deref().ok_or("缺少系统代理例外")?,
@@ -261,6 +277,16 @@ pub fn owned(root: &Path) -> bool {
         .and_then(|key| Proxy::read(&key))
         .is_ok_and(|p| p == lease.applied)
 }
+// Keep the WinINet settings stable while switching desktop providers.
+pub fn matches_plan(root: &Path, plan: &Plan) -> bool {
+    if !plan.system_proxy && !plan.clear_proxy {
+        return false;
+    }
+    let Ok(lease) = storage::read::<Lease>(&root.join(LEASE)) else {
+        return false;
+    };
+    proxy_values(&lease.old, plan).is_ok_and(|next| next == lease.applied) && owned(root)
+}
 pub fn restore(root: &Path) -> Result<bool, String> {
     let file = root.join(LEASE);
     if !file.try_exists().map_err(|_| ACCESS)? {
@@ -276,20 +302,46 @@ pub fn restore(root: &Path) -> Result<bool, String> {
     Ok(ours)
 }
 
-// Preserve active enterprise adapter routes. Never remove or modify another tunnel's routes.
-pub fn exclusions() -> Result<Vec<String>, String> {
-    const FAILED: &str = "无法核对活动 VPN 路由，已暂停应用 TUN";
-    struct Table(*mut MIB_IPFORWARD_TABLE2);
-    impl Drop for Table {
-        fn drop(&mut self) {
-            unsafe { FreeMibTable(self.0.cast()) }
+pub(super) struct Routes(*mut MIB_IPFORWARD_TABLE2);
+
+impl Drop for Routes {
+    fn drop(&mut self) {
+        unsafe { FreeMibTable(self.0.cast()) }
+    }
+}
+
+impl Routes {
+    pub(super) fn read(family: u16) -> Option<Self> {
+        let mut raw = ptr::null_mut();
+        if unsafe { GetIpForwardTable2(family, &mut raw) } != 0 || raw.is_null() {
+            return None;
+        }
+        Some(Self(raw))
+    }
+
+    pub(super) fn rows(&self) -> &[MIB_IPFORWARD_ROW2] {
+        // Windows owns the counted array until the table guard is dropped.
+        unsafe {
+            std::slice::from_raw_parts(
+                ptr::addr_of!((*self.0).Table).cast::<MIB_IPFORWARD_ROW2>(),
+                (*self.0).NumEntries as usize,
+            )
         }
     }
-    let mut raw = ptr::null_mut();
-    if unsafe { GetIpForwardTable2(AF_UNSPEC, &mut raw) } != 0 || raw.is_null() {
-        return Err(FAILED.into());
-    }
-    let table = Table(raw);
+}
+
+#[derive(Default)]
+pub(super) struct VpnRoutes {
+    pub exclude: Vec<String>,
+    // Only OpenConnect gets a bound outbound. Other VPN adapters still
+    // contribute TUN exclusions, but cannot claim company traffic.
+    pub office: std::collections::BTreeMap<String, Vec<String>>,
+    pub split_ready: bool,
+}
+
+pub(super) fn vpn_routes(tun: bool) -> Result<VpnRoutes, String> {
+    const FAILED: &str = "无法核对活动 VPN 路由，请等待网络就绪后重试";
+    let table = Routes::read(AF_UNSPEC).ok_or(FAILED)?;
     let mut exclude: Vec<String> = [
         "127.0.0.0/8",
         "169.254.0.0/16",
@@ -301,15 +353,13 @@ pub fn exclusions() -> Result<Vec<String>, String> {
     .into_iter()
     .map(String::from)
     .collect();
+    let mut office = std::collections::BTreeMap::<String, Vec<String>>::new();
+    let mut split_ready = false;
     let mut vpn = std::collections::HashMap::new();
-    // Windows owns the counted array until the table guard is dropped.
-    let rows = unsafe {
-        std::slice::from_raw_parts(
-            ptr::addr_of!((*table.0).Table).cast::<MIB_IPFORWARD_ROW2>(),
-            (*table.0).NumEntries as usize,
-        )
-    };
-    for row in rows {
+    for row in table.rows() {
+        if row.ValidLifetime == 0 || row.Loopback {
+            continue;
+        }
         if let std::collections::hash_map::Entry::Vacant(v) = vpn.entry(row.InterfaceIndex) {
             let mut nic = MIB_IF_ROW2 {
                 InterfaceIndex: row.InterfaceIndex,
@@ -319,36 +369,73 @@ pub fn exclusions() -> Result<Vec<String>, String> {
                 return Err(FAILED.into());
             }
             let desc = String::from_utf16_lossy(&nic.Description).to_ascii_lowercase();
-            let name = String::from_utf16_lossy(&nic.Alias);
-            v.insert(
-                nic.OperStatus == IfOperStatusUp
-                    && name.trim_end_matches('\0') != "NetDock-TUN"
-                    && ["wintun", "openconnect", "tap-windows"]
-                        .iter()
-                        .any(|s| desc.contains(s)),
-            );
+            let name = String::from_utf16_lossy(&nic.Alias)
+                .trim_end_matches('\0')
+                .to_owned();
+            let oc = desc.contains("openconnect");
+            let active = nic.OperStatus == IfOperStatusUp
+                && !name.is_empty()
+                && !name.eq_ignore_ascii_case("NetDock-TUN")
+                && (oc || desc.contains("wintun") || desc.contains("tap-windows"));
+            v.insert(active.then_some((name, oc)));
         }
-        if !vpn[&row.InterfaceIndex] {
+        let Some((name, oc)) = &vpn[&row.InterfaceIndex] else {
             continue;
-        }
+        };
         let prefix = row.DestinationPrefix;
         let bits = prefix.PrefixLength;
         if bits < 2 {
+            if !tun {
+                continue;
+            }
             return Err("现有 VPN 接管默认路由，不能叠加 TUN，请使用普通代理".into());
         }
         let ip = unsafe {
             match prefix.Prefix.si_family {
-                AF_INET => Ipv4Addr::from(prefix.Prefix.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes())
-                    .to_string(),
-                AF_INET6 => Ipv6Addr::from(prefix.Prefix.Ipv6.sin6_addr.u.Byte).to_string(),
+                AF_INET => {
+                    let ip = Ipv4Addr::from(prefix.Prefix.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
+                    if ip.is_loopback()
+                        || ip.is_link_local()
+                        || ip.is_multicast()
+                        || ip.is_broadcast()
+                        || ip.is_unspecified()
+                    {
+                        continue;
+                    }
+                    ip.to_string()
+                }
+                AF_INET6 => {
+                    let ip = Ipv6Addr::from(prefix.Prefix.Ipv6.sin6_addr.u.Byte);
+                    if ip.is_loopback()
+                        || ip.is_unicast_link_local()
+                        || ip.is_multicast()
+                        || ip.is_unspecified()
+                    {
+                        continue;
+                    }
+                    ip.to_string()
+                }
                 _ => continue,
             }
         };
-        exclude.push(format!("{ip}/{bits}"));
+        let cidr = format!("{ip}/{bits}");
+        if *oc {
+            split_ready |= row.Protocol != MIB_IPPROTO_LOCAL;
+            office.entry(name.clone()).or_default().push(cidr.clone());
+        }
+        exclude.push(cidr);
     }
     exclude.sort();
     exclude.dedup();
-    Ok(exclude)
+    for routes in office.values_mut() {
+        routes.sort();
+        routes.dedup();
+    }
+    Ok(VpnRoutes {
+        exclude,
+        office,
+        split_ready,
+    })
 }
 
 pub fn probe(port: u16) -> String {
@@ -408,6 +495,11 @@ pub fn trace(port: u16) -> Option<(std::net::IpAddr, bool)> {
             .output()
             .ok()?;
     if !output.status.success() {
+        #[cfg(test)]
+        eprintln!(
+            "Cloudflare Trace on port {port}, curl status {}",
+            output.status
+        );
         return None;
     }
     let body = std::str::from_utf8(&output.stdout).ok()?;
@@ -439,6 +531,11 @@ mod tests {
             Some("localhost;*.test.invalid;<local>")
         );
         assert_eq!(applied.server.as_deref(), Some("127.0.0.1:10808"));
+        plan.tun = true;
+        assert_eq!(
+            proxy_values(&old, &plan).unwrap().server.as_deref(),
+            Some("127.0.0.2:10808")
+        );
         plan.system_proxy = false;
         plan.clear_proxy = true;
         let cleared = proxy_values(&old, &plan).unwrap();

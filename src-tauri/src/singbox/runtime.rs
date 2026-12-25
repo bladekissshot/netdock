@@ -27,6 +27,7 @@ use windows_sys::Win32::{
 use zeroize::Zeroizing;
 
 mod host;
+pub(super) use host::elevate;
 
 // Official sing-box 1.13.14 windows-amd64 release. Re-pin together with
 // the compiler and fixtures. 1.14+ uses a different DNS dialect.
@@ -38,7 +39,10 @@ const INVALID: &str = "配置不符合 NetDock 运行范围，请重新导入";
 const FAILED: &str = "sing-box 后台启动失败，请检查权限和内核文件";
 const BAD_CONFIG: &str = "sing-box 配置校验失败，请核对节点、规则和内核版本";
 const PORT: &str = "未确认本次 sing-box 独占两个本地入口，请检查端口冲突";
-const ADAPTER: &str = "NetDock-TUN 已存在或未能启用，请检查已有隧道和 Windows 权限";
+const ADAPTER_BUSY: &str = "NetDock-TUN 仍被占用，请检查是否有其他隧道在使用该名称";
+const ADAPTER_QUERY: &str = "无法读取 Windows 网卡列表，未启动 TUN";
+const ADAPTER_TIMEOUT: &str = "sing-box 已监听，但 NetDock-TUN 未在规定时间内启用";
+const CORE_EXIT: &str = "sing-box 内核在启动完成前退出，请检查代理端口和内核配置";
 const TICK: Duration = Duration::from_millis(80);
 const LIMIT: usize = 4 * 1024 * 1024;
 
@@ -116,13 +120,46 @@ fn validate(exe: &Path, config: &Value, elevated: bool) -> Result<Vec<File>, Str
     Ok(locks)
 }
 
-fn validate_inputs(config: &Value, tun: bool, ports: [u16; 2]) -> Result<(), String> {
+// Fixed loopback DNS return path. Never permit an arbitrary direct listener
+// (in particular an override destination) in the elevated worker.
+pub(super) fn dns_return(port: u16) -> Value {
+    serde_json::json!({"type":"direct","tag":"nd-dns-return","network":"udp",
+        "listen":"127.0.0.1","listen_port":port})
+}
+
+fn validate_inputs(config: &Value, tun: bool, ports: [u16; 2]) -> Result<bool, String> {
     let mut mixed = Vec::new();
     let mut tunnel = false;
+    let mut managed = false;
+    let mut has_dns = false;
     for inlet in config["inbounds"].as_array().ok_or(INVALID)? {
         match inlet["type"].as_str() {
+            Some("direct") if tun && !has_dns => {
+                let port = inlet["listen_port"]
+                    .as_u64()
+                    .and_then(|p| u16::try_from(p).ok())
+                    .ok_or(INVALID)?;
+                if port < 1024
+                    || inlet != &dns_return(port)
+                    || config["route"]["rules"][0]
+                        != serde_json::json!({"inbound":["nd-dns-return"],"action":"hijack-dns"})
+                {
+                    return Err(INVALID.into());
+                }
+                has_dns = true;
+            }
             Some("mixed") if inlet["listen"] == "127.0.0.1" => {
                 mixed.push(inlet["listen_port"].as_u64().ok_or(INVALID)?);
+            }
+            Some("mixed")
+                if !managed
+                    && inlet
+                        == &serde_json::json!({
+                            "type":"mixed", "tag":"wininet", "listen":super::system::MANAGED_IP,
+                            "listen_port":ports[0]
+                        }) =>
+            {
+                managed = true
             }
             Some("tun")
                 if !tunnel
@@ -142,7 +179,7 @@ fn validate_inputs(config: &Value, tun: bool, ports: [u16; 2]) -> Result<(), Str
     {
         return Err(INVALID.into());
     }
-    Ok(())
+    Ok(managed)
 }
 
 // Job handles are private to the worker. A hard worker crash cannot leave
@@ -240,6 +277,87 @@ impl Core {
     }
 }
 
+// Use a direct UDP listener rather than a SOCKS association: the latter
+// reports the TCP control port instead of the UDP peer's process identity.
+#[cfg(test)]
+pub(super) fn test_udp_relay(exe: &Path, guard: Value) -> Result<(), String> {
+    use serde_json::json;
+    use std::net::{Ipv6Addr, UdpSocket};
+    let host = Ipv6Addr::LOCALHOST;
+    let bind = || UdpSocket::bind((host, 0)).unwrap();
+    let port = |s: &UdpSocket| s.local_addr().unwrap().port();
+    let sink = bind();
+    sink.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    // A -> B -> sink is deliberately finite. Only A -> B originates from
+    // the running sing-box binary. A client can always reach B directly.
+    for guarded in [false, true] {
+        let (a, b) = (bind(), bind());
+        let (relay, tun) = (port(&a), port(&b));
+        let mut cfg = json!({
+            "inbounds":[
+                {"type":"direct","network":"udp","tag":"relay","listen":host,"listen_port":relay,
+                    "override_address":host,"override_port":tun},
+                {"type":"direct","network":"udp","tag":"app-tun","listen":host,"listen_port":tun,
+                    "override_address":host,"override_port":port(&sink)}
+            ],
+            "outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"find_process":true,"rules":[{"inbound":["relay","app-tun"],"outbound":"direct"}]}
+        });
+        if guarded {
+            cfg["route"]["rules"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, guard.clone());
+        }
+        check(exe, &cfg)?;
+        drop((a, b));
+        let mut core = Core::spawn(exe, &cfg, false, false)?;
+        let probe = |target: u16, marker: u8| {
+            let src = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).unwrap();
+            src.send_to(&[marker], (host, target)).unwrap();
+            let mut buf = [0; 8];
+            match sink.recv(&mut buf) {
+                Ok(1) => {
+                    assert_eq!(buf[0], marker);
+                    true
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    false
+                }
+                reply => panic!("unexpected UDP response: {reply:?}"),
+            }
+        };
+        assert!(
+            (0..5).any(|_| probe(tun, 1)),
+            "local UDP listener unavailable"
+        );
+        assert_eq!(
+            probe(relay, 2),
+            !guarded,
+            "only the managed second pass must be dropped"
+        );
+        assert!(probe(tun, 3), "ordinary application was affected");
+        core.child.kill().unwrap();
+        core.child.wait().unwrap();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn test_dns_core(exe: &Path, config: &Value) -> Result<impl Sized, String> {
+    assert!(config["inbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|i| i["listen"] == "127.0.0.1" && i["type"] == "direct" && i["network"] == "udp"));
+    Core::spawn(exe, config, false, false)
+}
+
 pub fn check(exe: &Path, config: &Value) -> Result<(), String> {
     let mut core = Core::spawn(exe, config, true, false)?;
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -258,7 +376,7 @@ pub fn check(exe: &Path, config: &Value) -> Result<(), String> {
     }
 }
 
-fn listening(pid: u32, ports: [u16; 2]) -> bool {
+fn listening(pid: u32, ports: [u16; 2], managed: bool) -> bool {
     // The Windows TCP table is a DWORD count followed by DWORD-aligned rows.
     let mut table = vec![0u32; 2048];
     for _ in 0..3 {
@@ -287,26 +405,58 @@ fn listening(pid: u32, ports: [u16; 2]) -> bool {
                 table[0] as usize,
             )
         };
-        return ports.iter().all(|port| {
+        let owns = |addr: [u8; 4], port: u16| {
             rows.iter().any(|row| {
                 row.dwOwningPid == pid
-                    && row.dwLocalAddr.to_ne_bytes() == [127, 0, 0, 1]
-                    && u16::from_be(row.dwLocalPort as u16) == *port
+                    && row.dwLocalAddr.to_ne_bytes() == addr
+                    && u16::from_be(row.dwLocalPort as u16) == port
             })
-        });
+        };
+        return ports.iter().all(|&port| owns([127, 0, 0, 1], port))
+            && (!managed || owns(super::system::MANAGED_IP.octets(), ports[0]));
     }
     false
 }
 
-pub(super) fn adapter() -> Option<bool> {
-    unsafe {
-        let mut row = MIB_IF_ROW2::default();
-        if ConvertInterfaceAliasToLuid(windows_sys::core::w!("NetDock-TUN"), &mut row.InterfaceLuid)
-            != 0
-        {
-            return None;
+// Read alias and status from the same snapshot. During Wintun teardown the
+// alias can still resolve to a LUID whose interface no longer exists.
+fn adapter_in(rows: &[MIB_IF_ROW2]) -> Option<bool> {
+    rows.iter()
+        .find(|row| {
+            let len = row
+                .Alias
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(row.Alias.len());
+            len == "NetDock-TUN".len()
+                && String::from_utf16_lossy(&row.Alias[..len]).eq_ignore_ascii_case("NetDock-TUN")
+        })
+        .map(|row| row.OperStatus == IfOperStatusUp)
+}
+
+fn adapter() -> Result<Option<bool>, &'static str> {
+    let table = crate::network::Table::read().ok_or(ADAPTER_QUERY)?;
+    Ok(adapter_in(table.rows()))
+}
+
+pub(super) fn tun_up() -> bool {
+    adapter() == Ok(Some(true))
+}
+
+// The old host exiting does not synchronize Windows interface removal.
+// Wait before requesting elevation, including on rollback and auto-connect.
+// Never delete a device or assume a down interface belongs to our process.
+fn wait_for_release(
+    mut read: impl FnMut() -> Result<Option<bool>, &'static str>,
+    timeout: Duration,
+) -> Result<(), &'static str> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match read() {
+            Ok(None) => return Ok(()),
+            state if Instant::now() >= deadline => return Err(state.err().unwrap_or(ADAPTER_BUSY)),
+            _ => thread::sleep(TICK),
         }
-        Some(GetIfEntry2(&mut row) == 0 && row.OperStatus == IfOperStatusUp)
     }
 }
 
@@ -331,8 +481,8 @@ impl Running {
 
 pub fn start(exe: &Path, config: &Value, tun: bool, ports: [u16; 2]) -> Result<Running, String> {
     validate_inputs(config, tun, ports)?;
-    if tun && adapter().is_some() {
-        return Err(ADAPTER.into());
+    if tun {
+        wait_for_release(adapter, Duration::from_secs(5))?;
     }
     host::launch(exe, config, tun, ports)
 }
@@ -358,6 +508,91 @@ mod tests {
                 { "type": "mixed", "listen": "127.0.0.1", "listen_port": 12346 }
             ]
         })
+    }
+
+    #[test]
+    fn restart_waits_through_tun_removal_and_ignores_other_interfaces() {
+        let nic = |name: &str, status| {
+            let mut row = MIB_IF_ROW2 {
+                OperStatus: status,
+                ..Default::default()
+            };
+            for (unit, c) in row.Alias.iter_mut().zip(name.encode_utf16()) {
+                *unit = c;
+            }
+            row
+        };
+        let up = nic("NetDock-TUN", IfOperStatusUp);
+        let down = nic(
+            "netdock-tun",
+            windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusDown,
+        );
+        let other = nic("NetDock-TUN 2", IfOperStatusUp);
+        assert_eq!(adapter_in(&[up]), Some(true));
+        assert_eq!(adapter_in(&[down]), Some(false));
+        assert_eq!(adapter_in(&[other]), None);
+
+        let mut samples = [
+            Ok(adapter_in(&[up])),
+            Err(ADAPTER_QUERY),
+            Ok(adapter_in(&[down])),
+            Ok(adapter_in(&[other])),
+        ]
+        .into_iter();
+        assert_eq!(
+            wait_for_release(|| samples.next().unwrap(), Duration::from_secs(3)),
+            Ok(())
+        );
+        assert_eq!(samples.len(), 0);
+    }
+
+    #[test]
+    fn startup_and_rollback_reject_persistent_conflicts_and_unknown_state() {
+        for up in [false, true] {
+            assert_eq!(
+                wait_for_release(|| Ok(Some(up)), Duration::ZERO),
+                Err(ADAPTER_BUSY)
+            );
+        }
+        assert_eq!(
+            wait_for_release(|| Err(ADAPTER_QUERY), Duration::ZERO),
+            Err(ADAPTER_QUERY)
+        );
+        assert_eq!(wait_for_release(|| Ok(None), Duration::ZERO), Ok(()));
+    }
+
+    #[test]
+    #[ignore = "read-only check against an already running NetDock TUN"]
+    fn local_running_tun_is_protected() {
+        assert!(tun_up());
+        assert_eq!(wait_for_release(adapter, Duration::ZERO), Err(ADAPTER_BUSY));
+    }
+
+    #[test]
+    fn dns_return_only_accepts_the_fixed_tun_loopback_listener() {
+        let mut c = config();
+        c["inbounds"].as_array_mut().unwrap().extend([
+            json!({"type":"tun","interface_name":"NetDock-TUN","auto_route":true,"strict_route":false}),
+            dns_return(50808),
+        ]);
+        c["route"] = json!({"rules":[{"inbound":["nd-dns-return"],"action":"hijack-dns"}]});
+        let validate = |cfg: &Value| validate_inputs(cfg, true, [12345, 12346]);
+        assert!(validate(&c).is_ok());
+        for bad in [
+            json!({"listen":"0.0.0.0"}),
+            json!({"override_address":"example.org"}),
+            json!({"listen_port":53}),
+            json!({"network":"tcp"}),
+        ] {
+            let mut changed = c.clone();
+            changed["inbounds"][3]
+                .as_object_mut()
+                .unwrap()
+                .extend(bad.as_object().unwrap().clone());
+            assert!(validate(&changed).is_err());
+        }
+        c["route"]["rules"][0]["action"] = json!("route");
+        assert!(validate(&c).is_err());
     }
 
     #[test]
@@ -389,9 +624,13 @@ mod tests {
             one.local_addr().unwrap().port(),
             two.local_addr().unwrap().port(),
         ];
-        assert!(listening(std::process::id(), ports));
-        assert!(!listening(u32::MAX, ports));
+        assert!(listening(std::process::id(), ports, false));
+        assert!(!listening(std::process::id(), ports, true));
+        let managed = TcpListener::bind((super::super::system::MANAGED_IP, ports[0])).unwrap();
+        assert!(listening(std::process::id(), ports, true));
+        drop(managed);
+        assert!(!listening(u32::MAX, ports, false));
         drop(one);
-        assert!(!listening(std::process::id(), ports));
+        assert!(!listening(std::process::id(), ports, false));
     }
 }

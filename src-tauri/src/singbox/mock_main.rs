@@ -12,6 +12,9 @@ fn main() {
 #[path = "../bindings.rs"]
 mod bindings;
 #[cfg(windows)]
+#[path = "../network.rs"]
+mod network;
+#[cfg(windows)]
 mod model;
 #[cfg(windows)]
 use model::*;
@@ -23,6 +26,12 @@ mod runtime;
 mod storage;
 #[cfg(windows)]
 mod system;
+
+// The isolated route lab never changes host IPv6 settings.
+#[cfg(windows)]
+mod ipv6 {
+    pub fn on_tun_ready() {}
+}
 
 #[cfg(windows)]
 fn valid_tun(inlet: &serde_json::Value) -> bool {

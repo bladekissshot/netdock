@@ -35,8 +35,8 @@ pub(super) fn argument() -> Option<Uuid> {
 }
 
 fn spawn(id: Uuid, tun: bool) -> Result<OwnedHandle, String> {
-    let exe = std::env::current_exe().map_err(|_| FAILED)?;
     if !tun {
+        let exe = std::env::current_exe().map_err(|_| FAILED)?;
         let mut cmd = Command::new(exe);
         #[cfg(not(test))]
         cmd.args([SWITCH, &id.to_string()]);
@@ -59,11 +59,16 @@ fn spawn(id: Uuid, tun: bool) -> Result<OwnedHandle, String> {
             .map(OwnedHandle::from)
             .map_err(|_| FAILED.into());
     }
+    elevate(&format!("{SWITCH} {id}"))
+}
+
+pub(in super::super) fn elevate(arguments: &str) -> Result<OwnedHandle, String> {
     if cfg!(test) || tauri::is_dev() {
         return Err(PRIVILEGE.into());
     }
+    let exe = std::env::current_exe().map_err(|_| FAILED)?;
     let file: Vec<_> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    let params: Vec<_> = format!("{SWITCH} {id}\0").encode_utf16().collect();
+    let params: Vec<_> = arguments.encode_utf16().chain(Some(0)).collect();
     thread::spawn(move || unsafe {
         if CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) < 0 {
             return Err(FAILED.into());
@@ -111,11 +116,14 @@ fn failure(process: &OwnedHandle) -> String {
     }
     match code {
         2 => PORT,
-        3 => ADAPTER,
+        3 => ADAPTER_BUSY,
         4 => CHANGED,
         5 => INVALID,
         6 => PRIVILEGE,
         7 => BAD_CONFIG,
+        8 => ADAPTER_QUERY,
+        9 => ADAPTER_TIMEOUT,
+        10 => CORE_EXIT,
         _ => FAILED,
     }
     .into()
@@ -260,13 +268,14 @@ fn run(id: Uuid) -> Result<(), String> {
     let (exe, config, tun, ports): (PathBuf, Value, bool, [u16; 2]) =
         serde_json::from_slice(&frame).map_err(|_| INVALID)?;
     drop(frame);
-    validate_inputs(&config, tun, ports)?;
+    let managed = validate_inputs(&config, tun, ports)?;
     if tun {
         if unsafe { IsUserAnAdmin() } == 0 || cfg!(test) {
             return Err(PRIVILEGE.into());
         }
-        if adapter().is_some() {
-            return Err(ADAPTER.into());
+        // Another process could have acquired the name during the UAC prompt.
+        if adapter()?.is_some() {
+            return Err(ADAPTER_BUSY.into());
         }
     }
     // Test harnesses may have a console. Only detach this single-purpose host.
@@ -283,16 +292,21 @@ fn run(id: Uuid) -> Result<(), String> {
     let mut ready = false;
     while available(&pipe).is_some() {
         if core.child.try_wait().map_err(|_| FAILED)?.is_some() {
-            return Err(if tun { ADAPTER } else { PORT }.into());
+            return Err(CORE_EXIT.into());
         }
         if !ready {
-            if listening(core.child.id(), ports) && (!tun || adapter() == Some(true)) {
+            let bound = listening(core.child.id(), ports, managed);
+            if bound && (!tun || tun_up()) {
+                if tun {
+                    super::super::ipv6::on_tun_ready();
+                }
                 if pipe.write_all(&[1]).is_err() {
                     break;
                 }
                 ready = true;
             } else if Instant::now() >= deadline {
-                break;
+                core.stop();
+                return Err(if bound { ADAPTER_TIMEOUT } else { PORT }.into());
             }
         }
         thread::sleep(if ready {
@@ -305,7 +319,7 @@ fn run(id: Uuid) -> Result<(), String> {
     if ready {
         Ok(())
     } else {
-        Err(if tun { ADAPTER } else { PORT }.into())
+        Err(LOST.into())
     }
 }
 
@@ -313,11 +327,14 @@ pub(super) fn serve(id: Uuid) -> ! {
     let code = match run(id).err().as_deref() {
         None => 0,
         Some(PORT) => 2,
-        Some(ADAPTER) => 3,
+        Some(ADAPTER_BUSY) => 3,
         Some(CHANGED) => 4,
         Some(INVALID) => 5,
         Some(PRIVILEGE) => 6,
         Some(BAD_CONFIG) => 7,
+        Some(ADAPTER_QUERY) => 8,
+        Some(ADAPTER_TIMEOUT) => 9,
+        Some(CORE_EXIT) => 10,
         _ => 1,
     };
     std::process::exit(code)

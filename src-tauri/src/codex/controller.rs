@@ -24,6 +24,7 @@ struct Progress {
     cancellable: bool,
     company: Option<bool>,
     isp: Option<bool>,
+    proxy: Option<bool>,
     revision: Option<String>,
     route: Option<singbox::CodexRoute>,
 }
@@ -86,21 +87,34 @@ fn view(app: &AppHandle, c: &Controller) -> Value {
     };
     let mode = info.as_ref().map(|i| i.mode.as_str()).unwrap_or("unknown");
     let current = singbox::codex_route(app);
-    let network = current.is_some_and(|r| r.protected);
+    let subscribed = mode == "subscription";
+    let network = mode != "unknown" && current.is_some_and(|r| r.matches_mode(subscribed));
+    let tools = network
+        && current.is_some_and(|r| {
+            info.as_ref().and_then(|i| i.tool_port)
+                == Some(if subscribed { r.port } else { r.normal_port })
+        });
     let same = info
         .as_ref()
         .is_some_and(|i| p.revision.as_ref() == Some(&i.revision));
-    let verified =
-        !busy && same && (mode == "api" || (network && p.route == current && p.isp == Some(true)));
+    let verified = !busy
+        && same
+        && tools
+        && p.route == current
+        && if subscribed {
+            p.isp == Some(true)
+        } else {
+            p.company == Some(true) && p.proxy == Some(true)
+        };
     json!({"mode":mode,"backup":info.is_some_and(|i|i.backup),"running":desktop::running(),
         "busy":busy,"phase":p.phase,"error":p.error,"notice":p.notice,
         "verified":verified,"readOnly":ro,"cli":desktop::find().is_some(),"browser":browser::find().is_some(),
-        "network":network,"company":p.company,"isp":if current==p.route{p.isp}else{None},"cancellable":busy&&p.cancellable})
+        "network":network,"tools":tools,"proxy":if current==p.route{p.proxy}else{None},"company":p.company,"isp":if current==p.route{p.isp}else{None},"cancellable":busy&&p.cancellable})
 }
 
 fn verify_isp(app: &AppHandle, c: &Controller, route: singbox::CodexRoute) -> Result<(), String> {
     let result = route.verify().and_then(|_| {
-        if route.protected && !desktop::test_tun(route.ip) {
+        if route.protected && !desktop::test_tun(route.ip, true) {
             return Err("TUN 实际出口未通过日本静态 IP 验证，已中止操作".into());
         }
         if singbox::codex_route(app) == Some(route) {
@@ -117,21 +131,45 @@ fn verify_isp(app: &AppHandle, c: &Controller, route: singbox::CodexRoute) -> Re
     result
 }
 
-// All paths after the write go through one commit or conflict-aware rollback.
-// Do not change the ISP path during rollback: an existing session can still
-// refresh its login in the background even when the foreground operation fails.
+fn verify_proxy(app: &AppHandle, c: &Controller, route: singbox::CodexRoute) -> Result<(), String> {
+    let result = route.verify_normal().and_then(|ip| {
+        if route.api && !desktop::test_tun(ip, false) {
+            return Err("TUN 实际出口与普通代理不一致或无法确认，请检查线路".into());
+        }
+        if singbox::codex_route(app) != Some(route) {
+            return Err(LOST.into());
+        }
+        Ok(())
+    });
+    c.edit(|p| {
+        p.route = Some(route);
+        p.proxy = Some(result.is_ok());
+    });
+    proceed(app)?;
+    result
+}
+
 fn transaction(
     home: &Path,
     info: &profile::Info,
-    subscription: bool,
+    target: profile::Target,
     verify: impl FnOnce() -> Result<(), String>,
 ) -> Result<String, String> {
-    let change = profile::switch(home, &info.revision, subscription)?;
+    let change = profile::switch(home, &info.revision, target)?;
     let result = verify().and_then(|_| {
         let after = profile::inspect(home)?;
-        if (subscription && after.mode == "subscription" && after.provider == "openai")
-            || (!subscription && after.mode == "api" && after.provider != "openai")
-        {
+        let correct_mode = match target {
+            profile::Target::Subscription(_) => {
+                after.mode == "subscription" && after.provider == "openai"
+            }
+            profile::Target::Api(_) => {
+                after.mode == "api"
+                    && after.provider != "openai"
+                    && after.company_host == info.company_host
+                    && after.company_port == info.company_port
+            }
+        };
+        if correct_mode && after.tool_port == Some(target.port()) {
             Ok(after.revision)
         } else {
             Err("未能确认目标配置".into())
@@ -159,17 +197,22 @@ fn restart_switch(
     dir: &Path,
     current: &profile::Info,
     subscription: bool,
-    verify: impl FnOnce() -> Result<(), String>,
+    work: impl FnOnce(singbox::CodexRoute) -> Result<String, String>,
 ) -> Result<String, String> {
     proceed(app)?;
     c.phase("请求 Codex 桌面端正常退出，等待旧会话关闭");
     let closed = desktop::close_for_switch()?;
-    let result = proceed(app).and_then(|_| transaction(dir, current, subscription, verify));
+    c.phase(if subscription {
+        "准备日本固定 ISP 分流，可能需要管理员授权"
+    } else {
+        "准备公司 VPN 和普通代理分流，可能需要管理员授权"
+    });
+    let result = proceed(app).and_then(|_| singbox::with_codex_route(app, subscription, work));
     if result.is_err()
         && closed
         && !app.state::<oc::Controller>().exiting.load(SeqCst)
         && profile::inspect(dir).is_ok_and(|next| next.mode == current.mode)
-        && (current.mode == "api" || singbox::codex_route(app).is_some_and(|r| r.protected))
+        && singbox::codex_route(app).is_some_and(|r| r.matches_mode(current.mode == "subscription"))
     {
         desktop::open_chat();
     }
@@ -189,6 +232,24 @@ fn switch(app: &AppHandle, c: &Controller, action: &str) -> Result<(), String> {
         c.edit(|p| p.company = Some(ok));
         proceed(app)?;
         if action == "check" {
+            if current.mode == "api" {
+                c.phase("核对运行中的普通代理");
+                let route = singbox::codex_route(app).ok_or("请先启动受管 sing-box")?;
+                verify_proxy(app, c, route)?;
+                c.phase("核对网页版 ChatGPT 的固定 ISP 入口");
+                verify_isp(app, c, route)?;
+                c.edit(|p| {
+                    p.notice = if !ok {
+                        "普通代理可达，公司 VPN 或 TLS 尚未通过。"
+                    } else if !route.api || current.tool_port != Some(route.normal_port) {
+                        "公司 API 与普通代理可达。请重新核验公司 API 以同步应用和命令行分流。"
+                    } else {
+                        "公司 VPN、TLS、普通代理和网页版固定 ISP 入口已通过预检。"
+                    }
+                    .into()
+                });
+                return Ok(());
+            }
             c.phase("核对运行中 ISP 的静态 IP 和日本地区");
             let Some(route) = singbox::codex_route(app) else {
                 return Err("请先启动受管 sing-box，确认已配置静态 ISP".into());
@@ -204,65 +265,94 @@ fn switch(app: &AppHandle, c: &Controller, action: &str) -> Result<(), String> {
             });
             return Ok(());
         }
-        if current.mode != "subscription" || !current.backup {
+        if current.mode == "subscription" && !current.backup {
             return Err("需要已备份的公司 API 配置".into());
         }
         if !ok {
             return Err("未确认公司 API 经过 VPN 且 TLS 正常，请先检查 OpenConnect".into());
         }
-        c.phase("还原公司 API 配置");
-        let revision = restart_switch(app, c, &dir, &current, false, || proceed(app))?;
+        let revision = restart_switch(app, c, &dir, &current, false, |route| {
+            proceed(app)?;
+            c.phase("核对普通代理和 TUN 出口");
+            if verify_proxy(app, c, route).is_err() {
+                proceed(app)?;
+                thread::sleep(Duration::from_secs(2));
+                verify_proxy(app, c, route)?;
+            }
+            c.phase("恢复公司 API 配置并复核 VPN 选路");
+            transaction(
+                &dir,
+                &current,
+                profile::Target::Api(route.normal_port),
+                || {
+                    let ok = desktop::company(&current.company_host, current.company_port);
+                    c.edit(|p| p.company = Some(ok));
+                    if !ok {
+                        return Err("网络切换后公司 API 的 VPN 或 TLS 检查未通过".into());
+                    }
+                    if singbox::codex_route(app) != Some(route) {
+                        return Err(LOST.into());
+                    }
+                    proceed(app)
+                },
+            )
+        })?;
         c.edit(|p| p.revision = Some(revision));
     } else {
         let cli = desktop::find().ok_or("未找到已安装 Codex 桌面包内的官方 CLI")?;
-        c.phase("准备日本 ISP 应用分流，可能需要 Windows 管理员授权");
-        let route = singbox::prepare_codex(app)?;
-        proceed(app)?;
-        c.phase("核对固定出口 IP 与日本地区");
-        // A URLTest group may still be selecting its first live chain.
-        if verify_isp(app, c, route).is_err() {
+        let revision = restart_switch(app, c, &dir, &current, true, |route| {
             proceed(app)?;
-            thread::sleep(Duration::from_secs(2));
-            verify_isp(app, c, route)?;
-        }
-        c.phase("备份并切换 config.toml");
-        let guard = || {
-            proceed(app)?;
-            if singbox::codex_route(app) != Some(route) {
-                return Err(LOST.into());
+            c.phase("核对固定出口 IP 与日本地区");
+            // A URLTest group may still be selecting its first live chain.
+            if verify_isp(app, c, route).is_err() {
+                proceed(app)?;
+                thread::sleep(Duration::from_secs(2));
+                verify_isp(app, c, route)?;
             }
-            Ok(())
-        };
-        guard()?;
-        let revision = restart_switch(app, c, &dir, &current, true, || {
+            c.phase("备份并切换 config.toml");
+            let guard = || {
+                proceed(app)?;
+                if singbox::codex_route(app) != Some(route) {
+                    return Err(LOST.into());
+                }
+                Ok(())
+            };
             guard()?;
-            c.phase("通过官方 Codex 服务核验登录方式和服务商");
-            let mut last_check = Instant::now();
-            server::ensure(
-                &cli,
+            transaction(
                 &dir,
-                route.port,
+                &current,
+                profile::Target::Subscription(route.port),
                 || {
                     guard()?;
-                    if last_check.elapsed() > Duration::from_secs(20) {
-                        verify_isp(app, c, route)?;
-                        last_check = Instant::now();
-                    }
-                    Ok(())
-                },
-                |link| {
+                    c.phase("通过官方 Codex 服务核验登录方式和服务商");
+                    let mut last_check = Instant::now();
+                    server::ensure(
+                        &cli,
+                        &dir,
+                        route.port,
+                        || {
+                            guard()?;
+                            if last_check.elapsed() > Duration::from_secs(20) {
+                                verify_isp(app, c, route)?;
+                                last_check = Instant::now();
+                            }
+                            Ok(())
+                        },
+                        |link| {
+                            guard()?;
+                            c.phase("验证登录浏览器出口");
+                            verify_isp(app, c, route)?;
+                            let browser =
+                                browser::find().ok_or("请安装标准版 Chrome 或 Edge 后重新登录")?;
+                            c.phase("请在专用浏览器中完成 ChatGPT 登录");
+                            browser::open(&browser, route.port, link, guard)
+                        },
+                    )?;
+                    c.phase("核对登录后的出口与订阅配置");
                     guard()?;
-                    c.phase("验证登录浏览器出口");
-                    verify_isp(app, c, route)?;
-                    let browser =
-                        browser::find().ok_or("请安装标准版 Chrome 或 Edge 后重新登录")?;
-                    c.phase("请在专用浏览器中完成 ChatGPT 登录");
-                    browser::open(&browser, route.port, link, guard)
+                    verify_isp(app, c, route)
                 },
-            )?;
-            c.phase("核对登录后的出口与订阅配置");
-            guard()?;
-            verify_isp(app, c, route)
+            )
         })?;
         c.edit(|p| p.revision = Some(revision));
     }
@@ -352,16 +442,41 @@ mod tests {
         let original="model_provider='work'\nforced_login_method='api'\n[model_providers.work]\nname='test'\nbase_url='https://example.invalid/v1'\nwire_api='responses'\n";
         std::fs::write(&file, original).unwrap();
         let inspect = || profile::inspect(&dir).unwrap();
-        let cancelled = transaction(&dir, &inspect(), true, || {
-            assert_eq!(inspect().mode, "subscription");
-            Err(CANCEL.into())
-        });
+        let cancelled = transaction(
+            &dir,
+            &inspect(),
+            profile::Target::Subscription(20809),
+            || {
+                assert_eq!(inspect().mode, "subscription");
+                assert_eq!(inspect().tool_port, Some(20809));
+                Err(CANCEL.into())
+            },
+        );
         assert!(cancelled.is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
-        transaction(&dir, &inspect(), true, || Ok(())).unwrap();
+        transaction(
+            &dir,
+            &inspect(),
+            profile::Target::Subscription(20809),
+            || Ok(()),
+        )
+        .unwrap();
         assert!(inspect().backup);
-        transaction(&dir, &inspect(), false, || Ok(())).unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        let active = std::fs::read(&file).unwrap();
+        assert!(
+            transaction(&dir, &inspect(), profile::Target::Api(20808), || Err(
+                CANCEL.into()
+            ))
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), active);
+        transaction(&dir, &inspect(), profile::Target::Api(20808), || Ok(())).unwrap();
+        assert_eq!(inspect().mode, "api");
+        assert_eq!(inspect().tool_port, Some(20808));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("netdock/api.toml")).unwrap(),
+            original
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
@@ -370,7 +485,7 @@ mod tests {
         assert!(desktop::find().is_some(), "missing official package");
         assert!(browser::find().is_some(), "missing login browser");
         let info = profile::inspect(&home()?)?;
-        assert_eq!(info.mode, "api");
+        assert!(info.mode == "api" || info.backup);
         assert!(
             desktop::company(&info.company_host, info.company_port),
             "no VPN TLS"

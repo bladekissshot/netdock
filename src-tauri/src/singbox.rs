@@ -6,11 +6,19 @@ use {serde_json::Value, tauri::AppHandle};
 #[cfg(windows)]
 mod import;
 #[cfg(windows)]
+mod ipv6;
+#[cfg(windows)]
+pub(crate) use ipv6::worker as ipv6_worker;
+#[cfg(windows)]
 mod manage;
+#[cfg(windows)]
+mod office;
 #[cfg(windows)]
 pub(crate) mod runtime;
 #[cfg(windows)]
 mod startup;
+#[cfg(windows)]
+mod steam;
 #[cfg(windows)]
 mod storage;
 #[cfg(windows)]
@@ -20,7 +28,7 @@ mod system;
 #[cfg(windows)]
 pub use manage::{choose_app, handle, monitor, shutdown, Controller};
 #[cfg(windows)]
-pub(crate) use manage::{codex_route, prepare_codex, CodexRoute};
+pub(crate) use manage::{codex_route, with_codex_route, CodexRoute};
 
 // The desktop always uses the full managed TUN. The separate mock executable
 // compiles its own narrower, on-link-only adapter policy.

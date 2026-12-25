@@ -166,6 +166,8 @@ fn main() {
     oc::worker();
     #[cfg(windows)]
     singbox::runtime::worker();
+    #[cfg(windows)]
+    singbox::ipv6_worker();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_main_window(app)

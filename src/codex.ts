@@ -14,8 +14,10 @@ export type CodexView = {
   cli: boolean
   browser: boolean
   network: boolean
+  tools: boolean
   company: boolean | null
   isp: boolean | null
+  proxy: boolean | null
   cancellable: boolean
 }
 

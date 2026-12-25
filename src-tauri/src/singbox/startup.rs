@@ -46,12 +46,7 @@ impl Preference {
     }
 
     pub fn plan(&self, saved: &Plan) -> Option<Plan> {
-        self.auto_connect.then(|| Plan {
-            system_proxy: true,
-            clear_proxy: false,
-            route_mode: "rule".into(),
-            ..saved.clone()
-        })
+        self.auto_connect.then(|| saved.clone())
     }
 }
 
@@ -65,7 +60,7 @@ pub(super) struct Probe {
 
 pub(super) type Sample = Arc<OnceLock<Probe>>;
 
-fn binary(name: &str) -> Option<Command> {
+pub(super) fn binary(name: &str) -> Option<Command> {
     let mut data = [0u16; 1024];
     // Windows returns the character count without the terminator on success.
     let n = unsafe { GetSystemDirectoryW(data.as_mut_ptr(), data.len() as u32) } as usize;
@@ -149,7 +144,7 @@ pub(super) fn begin(port: u16) -> Sample {
 mod tests {
     use super::*;
     #[test]
-    fn independent_toggle_reuses_selection_and_resets_only_modes() {
+    fn independent_toggle_keeps_saved_system_proxy_and_tun_modes() {
         let dir = std::env::temp_dir().join(format!("netdock-startup-{}", uuid::Uuid::new_v4()));
         let saved = Plan {
             node: "selected".into(),
@@ -167,16 +162,18 @@ mod tests {
         assert!(prefs.plan(&saved).is_none());
         prefs.save(&dir, true).unwrap();
         let active = Preference::load(&dir).unwrap().plan(&saved).unwrap();
-        assert!(active.system_proxy && !active.clear_proxy && active.route_mode == "rule");
-        assert!(
-            active
-                == Plan {
-                    system_proxy: true,
-                    clear_proxy: false,
-                    route_mode: "rule".into(),
-                    ..saved.clone()
-                }
-        );
+        assert!(active == saved);
+        let mut legacy = Plan {
+            system_proxy: true,
+            clear_proxy: false,
+            ..saved.clone()
+        };
+        assert!(prefs.plan(&legacy).unwrap() == legacy);
+        legacy.tun = false;
+        legacy.codex_isp = false;
+        assert!(prefs.plan(&legacy).unwrap() == legacy);
+        legacy.system_proxy = false;
+        assert!(prefs.plan(&legacy).unwrap() == legacy);
         assert!(!active.accept_insecure && !dir.join(storage::PLAN).exists());
         prefs.save(&dir, false).unwrap();
         assert!(Preference::load(&dir).unwrap().plan(&saved).is_none());
