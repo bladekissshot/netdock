@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { Activity, ArrowUp, Check, ChevronRight, CircleAlert, FileCheck2, FolderOpen, Globe2, Import, Network, Play, Plus, RefreshCw, Search, ShieldAlert, Square, Trash2 } from 'lucide-react'
-import { box, chooseExe, type Action, type BoxView, type Catalog, type Subscription, type Plan, type Target } from './singbox'
+import { box, chooseExe, type Action, type RuleAction, type BoxView, type Catalog, type Subscription, type Plan, type Target } from './singbox'
 import { SubscriptionPanel } from './SubscriptionPanel'
-import { RouteRules, RuleDialog } from './RouteRules'
+import { RouteRules, RuleDialog, RuleSwitch } from './RouteRules'
 import { Mark } from './Mark'
 import { clock } from './model'
 import './singbox.css'
@@ -11,15 +11,31 @@ const targets: Record<Target, string> = { normal: '机场', isp: '固定 ISP', d
 const panels = { overview: '分流概览', apps: '应用白名单', rules: '路由规则', nodes: '节点', subs: '订阅', settings: '高级' }
 type Panel = keyof typeof panels
 type Lane = 'normal' | 'isp'
-type Confirm = 'start' | 'stop' | 'choose' | 'import' | 'refresh' | 'reload'
+type Confirm = 'apply' | 'node' | 'isp' | 'start' | 'stop' | 'choose' | 'import' | 'refresh' | 'reload'
 type Update = (change: Partial<Plan>) => void
+function isRuleAction(action: string | null): action is RuleAction {
+  return action === 'domains' || action === 'baseRules' || action === 'apps'
+}
+function restartReason(view: BoxView, plan: Plan) {
+  const active = view.active
+  if (!active) return ''
+  if (plan.port !== active.port || plan.ispPort !== active.ispPort) return '监听端口变更'
+  if (plan.tun !== active.tun) return 'TUN 网卡变更'
+  if (plan.codexApi !== active.codexApi || plan.codexIsp !== active.codexIsp) return 'Codex 接入策略变更'
+  if (plan.tun && plan.systemProxy && !view.wininet) return '需新增系统代理入口'
+  if (view.missing?.node.includes(plan.node) || view.missing?.isp.includes(plan.isp)) return '所选线路新增或参数已变更'
+  return ''
+}
 const actions: Record<Action, string> = {
+  apply: '应用设置', node: '切换机场节点', isp: '切换 ISP 线路', routeMode: '切换路由模式', ipv6Mode: '切换 IPv6 模式',
+  domains: '更新优先规则', baseRules: '更新基础规则', apps: '更新应用规则',
   enableStartup: '开启自动连接', disableStartup: '关闭自动连接', ping: '探测 Google',
   view: '读取本机状态', status: '刷新状态', import: '读取本机配置', choose: '选择配置来源',
   start: '启动代理', stop: '停止代理', check: '校验配置', test: '测试两条入口', save: '保存方案',
   folder: '打开配置目录', reload: '从磁盘重新加载', refresh: '更新订阅',
 }
 const complete: Partial<Record<Action, string>> = {
+  apply: '设置已应用', node: '机场节点已更新', isp: 'ISP 线路已更新', routeMode:'路由模式已更新', ipv6Mode:'IPv6 模式已更新',
   enableStartup: '已开启启动时自动连接', disableStartup: '已关闭启动时自动连接',
   import: '已读取本机配置', choose: '已读取所选配置', save: '已保存方案',
   start: '已启动托管代理', stop: '已停止托管代理', check: '配置校验完成', test: '入口测试完成',
@@ -141,8 +157,8 @@ function Overview({draft, catalog, sites, update, open}:{
   </div>
 }
 
-function Routes({ catalog, draft, update, running, create, refresh }: {
-  catalog: Catalog; draft: Plan; update: Update; running: Plan | null; create:()=>void; refresh:()=>void
+function Routes({ catalog, draft, update, running, missing, create, refresh }: {
+  catalog: Catalog; draft: Plan; update: Update; running: Plan | null; missing:BoxView['missing']; create:()=>void; refresh:()=>void
 }) {
   const [lane, setLane] = useState<Lane>('normal')
   const [search, setSearch] = useState('')
@@ -153,11 +169,16 @@ function Routes({ catalog, draft, update, running, create, refresh }: {
   const nodes: Array<Catalog['isp'][number] & { group?: string; protocol?: string }> = normal ? catalog.nodes : catalog.isp
   const chosen = normal ? draft.node || catalog.defaultNode : draft.isp
   const active = running && (normal ? running.node || catalog.defaultNode : running.isp)
+  const cold = new Set(running ? missing?.[normal?'node':'isp'] : [])
+  function state(id:string) {
+    if (cold.has(id)) return '需重启'
+    return id === active ? '使用中' : id === chosen ? '已选' : ''
+  }
   const query = search.trim().toLowerCase()
   const results = nodes.filter(n => (!group || n.group === group)
     && [n.name, n.protocol, n.group].join(' ').toLowerCase().includes(query))
   function change(id: string) {
-    if (chosen === id && (normal ? draft.node : draft.isp) === id) return
+    if ((normal ? draft.node : draft.isp) === id && (!running || (normal ? running.node : running.isp) === id)) return
     update({ ...(normal ? { node: id } : { isp: id }), acceptInsecure: false })
   }
   useEffect(() => { if (list.current) list.current.scrollTop = 0 }, [lane, query, group])
@@ -183,18 +204,18 @@ function Routes({ catalog, draft, update, running, create, refresh }: {
       <div className="sb-node sb-colhead"><span>#</span><span>服务器别名</span><span>{normal ? '协议' : '类型'}</span><span>{normal ? '订阅分组' : '落地'}</span><span>状态</span></div>
       {!normal && <button className="sb-node" aria-pressed={!chosen} onClick={() => change('')}>
         <Activity size={16} className="blue"/><b>自动优选</b><small>自动测速</small><small>固定 ISP</small>
-        <small>{active === '' ? '使用中' : !chosen ? '已选' : ''}</small>
+        <small>{state('')}</small>
       </button>}
       {results.map((n,i) => <button className="sb-node" key={n.id} aria-pressed={n.id === chosen} onClick={() => change(n.id)}>
         {n.id === chosen ? <Check size={15}/> : <small>{i+1}</small>}
         <b title={n.name}>{n.name}</b><small>{n.protocol ?? '代理链'}</small>
         <small title={n.group}>{n.group ?? '固定 ISP'}</small>
         <small className="sb-state">{n.insecure && <span title="此线路跳过证书验证"><ShieldAlert size={13}/></span>}
-          {n.id === active ? '使用中' : n.id === chosen ? '已选' : ''}</small>
+          {state(n.id)}</small>
       </button>)}
       {!results.length && <p className="sb-none">没有匹配的服务器，请检查筛选或更新订阅。</p>}
     </div>
-    <div className="sb-row sb-help"><small>共 {results.length} 条</small>
+    <div className="sb-row sb-help"><small>共 {results.length} 条{running && ' · 点击切换，新连接生效'}</small>
       {normal && draft.node && <button className="link" onClick={() => change('')}>恢复默认节点</button>}
     </div>
   </>
@@ -206,17 +227,45 @@ function SteamPolicy() {
 
 function AppRules({ draft, update, pick }: {draft: Plan; update: Update; pick: () => void}) {
   const items = draft.apps
+  const [editing, setEditing] = useState<number>()
+  const dialog = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    if (editing === undefined) return
+    const el = dialog.current!
+    el.showModal()
+    return () => el.close()
+  }, [editing])
   return <div className="sb-editor">
     <div className="sb-row">
       <h3>应用进程 · {items.length}</h3>
       <button className="link" onClick={pick}><FolderOpen size={15}/>选择 EXE</button>
-      <button className="secondary" onClick={() => update({apps:[...items, {path:'',target:'normal'}]})}><Plus size={15}/>添加进程</button>
+      <button className="secondary" onClick={() => setEditing(items.length)}><Plus size={15}/>添加进程</button>
     </div>
-    {items.map(({ path, target }, i) => (draft.codexIsp || draft.codexApi) && /^(codex|chatgpt)\.exe$/i.test(path)
+    {editing !== undefined && <dialog ref={dialog} className="sb-dialog sb-rule-form" onCancel={()=>setEditing(undefined)}>
+      <h2>{items[editing] ? '编辑进程' : '添加进程'}</h2>
+      <form onSubmit={e=>{
+        e.preventDefault()
+        const data = new FormData(e.currentTarget)
+        const path = String(data.get('path')).trim()
+        const target = data.get('target') as Target
+        const apps = items.slice()
+        apps[editing] = {path, target, enabled:items[editing]?.enabled ?? true}
+        update({apps})
+        setEditing(undefined)
+      }}>
+        <label>进程名或完整路径<input autoFocus required name="path" placeholder="example.exe" defaultValue={items[editing]?.path}/></label>
+        <label>出站<select name="target" defaultValue={items[editing]?.target ?? 'normal'}>
+          {Object.entries(targets).map(([id,name])=><option key={id} value={id}>{name}</option>)}
+        </select></label>
+        <div className="sb-row"><button type="button" className="secondary" onClick={()=>setEditing(undefined)}>取消</button>
+          <button type="submit" className="primary">确认</button></div>
+      </form>
+    </dialog>}
+    {items.map(({ path, target, enabled }, i) => (draft.codexIsp || draft.codexApi) && /^(codex|chatgpt)\.exe$/i.test(path)
       ? <div key={i} className="sb-managed-app"><b>{path}</b><span>跟随 Codex</span><b>{targets[target]}</b></div>
       : <div className="sb-edit-line" key={i}>
-      <input aria-label={'应用进程'+(i+1)} spellCheck={false} autoComplete="off" placeholder="codex.exe 或完整路径"
-        className="sb-path" title={path} value={path} onChange={e => update({apps:items.map((a,j)=>i===j?{...a,path:e.target.value}:a)})}/>
+      <RuleSwitch enabled={enabled} label={'启用进程 '+path} toggle={()=>update({apps:items.map((a,j)=>i===j?{...a,enabled:!enabled}:a)})}/>
+      <button className="sb-path" title={'编辑进程 '+path} onClick={()=>setEditing(i)}><span>{path}</span></button>
       <select aria-label={'第 '+(i+1)+' 条规则的出口'} value={target}
         onChange={e => update({apps:items.map((a,j)=>i===j?{...a,target:e.target.value as Target}:a)})}>
         {Object.entries(targets).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
@@ -293,11 +342,13 @@ function ConfirmDialog({ action, view, draft, cancel, submit }: {
   const modal = useRef<HTMLDialogElement>(null)
   const [allow, setAllow] = useState(draft.acceptInsecure)
   const current = view.catalog && selection(view.catalog, draft)
-  const start = action === 'start'
+  const switching = action === 'node' || action === 'isp'
+  const start = action === 'start' || action === 'apply' || switching
   const stop = action === 'stop'
   const refresh = action === 'refresh'
   const reload = action === 'reload'
-  const title = start ? (view.running ? '保存并重启代理' : '保存并启动代理')
+  const title = switching ? actions[action] : action === 'apply' ? '保存并应用设置'
+    : start ? (view.running ? '保存并重启代理' : '保存并启动代理')
     : stop || reload || refresh ? actions[action] : '重新导入配置'
   useEffect(() => {
     const el = modal.current!
@@ -310,14 +361,15 @@ function ConfirmDialog({ action, view, draft, cancel, submit }: {
       <div className="sb-facts">
         <span>常规入口 · {draft.port}</span><b>{current.normal}</b>
         <span>ISP 入口 · {draft.ispPort}</span><b>{current.isp}</b>
-        <span>系统代理</span><b>{proxyMode(draft)}</b>
+        {!switching && <><span>系统代理</span><b>{proxyMode(draft)}</b>
         <span>路由模式</span><b>{modes[draft.routeMode]}</b>
         <span>应用 TUN</span><b>{draft.tun ? '开启 · ' + draft.apps.length + ' 条进程规则' : '关闭'}</b>
-        {draft.tun && <><span>IPv6 直连</span><b>{ipv6Modes[draft.ipv6Mode]}</b></>}
+        {draft.tun && <><span>IPv6 直连</span><b>{ipv6Modes[draft.ipv6Mode]}</b></>}</>}
       </div>
-      {view.running && <p>重启将中断此代理上的现有连接。</p>}
-      {(draft.systemProxy || draft.clearProxy) && <p>将修改当前用户的 Windows 代理设置。请先退出其他系统代理客户端。</p>}
-      {draft.tun && <p className="sb-risk">TUN 需管理员权限，会改变系统路由，可能影响办公 VPN 和 DNS。请先关闭其他透明代理。</p>}
+      {view.running && action === 'start' && <p>{restartReason(view,draft)}，重启将中断此代理上的现有连接。</p>}
+      {view.running && action !== 'start' && <p>无需重启代理，已建立的连接沿用原出口。</p>}
+      {!switching && (draft.systemProxy || draft.clearProxy) && <p>将修改当前用户的 Windows 代理设置。请先退出其他系统代理客户端。</p>}
+      {action === 'start' && draft.tun && <p className="sb-risk">TUN 需管理员权限，会改变系统路由，可能影响办公 VPN 和 DNS。请先关闭其他透明代理。</p>}
       {current.insecure && <label className="sb-agree">
         <input type="checkbox" checked={allow} onChange={e => setAllow(e.target.checked)}/>
         允许本方案使用跳过证书验证的线路。我了解这可能导致对端身份无法确认。
@@ -345,13 +397,54 @@ export function SingBox({ record }: { record: (message: string) => void }) {
   const [notice, setNotice] = useState('')
   const [stale, setStale] = useState(false)
   const [confirm, setConfirm] = useState<Confirm>()
+  const [line, setLine] = useState<Plan>()
   const sequence = useRef(0)
   const feedback = useRef<HTMLDivElement>(null)
 
   function update(change: Partial<Plan>) {
+    if (view && change.routeMode !== undefined && Object.keys(change).length===1) {
+      void request('routeMode', {...view.plan, ...change})
+      return
+    }
+    if (view && change.ipv6Mode !== undefined && Object.keys(change).length===1) {
+      void request('ipv6Mode', {...view.plan, ...change})
+      return
+    }
     setDraft(value => value && { ...value, ...change })
     setNotice('')
     setError('')
+  }
+
+  function switchLine(change: Partial<Plan>) {
+    if (!view?.catalog || !view.active) { update(change); return }
+    const key = change.node !== undefined ? 'node' : 'isp'
+    const next = {...view.plan, ...change}
+    if (view.missing?.[key].includes(next[key])) {
+      update(change)
+      setNotice('这条线路尚未载入，应用并重启后才能切换。当前连接未改变。')
+      return
+    }
+    const risky = key === 'node'
+      ? view.catalog.nodes.find(n=>n.id === (next.node || view.catalog!.defaultNode))?.insecure
+      : view.catalog.isp.some(n=>(!next.isp || next.isp===n.id) && n.insecure)
+    const insecure = !!selection(view.catalog,next).insecure
+    if (risky || (insecure && !view.plan.acceptInsecure)) {
+      setLine(next)
+      setConfirm(key)
+    } else {
+      void request(key,{...next,acceptInsecure:insecure})
+    }
+  }
+
+  function updateRules(change: Partial<Plan>) {
+    const key = Object.keys(change)[0]
+    if (!view || !isRuleAction(key)) return
+    const plan = {...view.plan, ...change}
+    if (key === 'apps') {
+      const invalid = validation(plan)
+      if (invalid) { setNotice(''); setError(invalid); return }
+    }
+    void request(key, plan)
   }
 
   async function manageGroup(action: 'editGroup'|'editAndRefresh'|'updateOne'|'refresh', group?: Subscription) {
@@ -364,7 +457,7 @@ export function SingBox({ record }: { record: (message: string) => void }) {
       if (id !== sequence.current) return false
       setView(next)
       setStale(false)
-      if (action !== 'editGroup') setDraft(value => value && {...value,acceptInsecure:false})
+      if (action !== 'editGroup') setDraft(value => value && {...value,acceptInsecure:next.plan.acceptInsecure})
       setNotice(next.notice)
       setRevision(n => n+1)
       record('sing-box · ' + (action.startsWith('edit') ? '订阅分组已保存' : '订阅更新完成'))
@@ -391,10 +484,14 @@ export function SingBox({ record }: { record: (message: string) => void }) {
       }
       const load = ['import', 'choose', 'reload'].includes(action)
       if (action === 'refresh') {
-        setDraft(prev => prev && {...prev, acceptInsecure:false})
+        setDraft(prev => prev && {...prev, acceptInsecure:next.plan.acceptInsecure})
         setRevision(n=>n+1)
       }
-      if (!draft || load || action === 'save' || action === 'start') setDraft(next.plan)
+      if (action==='node' || action==='isp') {
+        setDraft(prev => prev && {...prev,[action]:next.plan[action],acceptInsecure:next.plan.acceptInsecure})
+      } else if (isRuleAction(action) || action==='routeMode' || action==='ipv6Mode') {
+        setDraft(prev => prev && {...prev,[action]:next.plan[action]})
+      } else if (!draft || load || action === 'save' || action === 'start' || action === 'apply') setDraft(next.plan)
       if (load) setPanel('overview')
       setNotice(next.notice || complete[action] || '')
       if (complete[action]) record('sing-box · ' + complete[action])
@@ -456,7 +553,7 @@ export function SingBox({ record }: { record: (message: string) => void }) {
       const path = await chooseExe()
       if (!path || sequence.current !== id) return
       if (draft.apps.some(a => a.path.toLowerCase() === path.toLowerCase())) { setError('此进程路径已有规则。'); return }
-      update({ apps: [...draft.apps, { path, target: 'normal' }] })
+      updateRules({ apps: [...draft.apps, { path, target: 'normal', enabled:true }] })
     } catch {
       if (sequence.current === id) setError('无法选择程序，请手动填写进程名或完整路径。')
     } finally { if (sequence.current === id) setBusy(null) }
@@ -467,9 +564,13 @@ export function SingBox({ record }: { record: (message: string) => void }) {
   const invalid = draft && validation(draft)
   const dirty = draft && JSON.stringify(draft) !== JSON.stringify(view?.plan)
   const active = !stale && view?.running ? view.active : null
-  const pending = active && (view?.needsRestart || JSON.stringify(draft) !== JSON.stringify(active))
+  const reason = view && draft ? restartReason(view,draft) : ''
+  const pending = active && (reason || JSON.stringify(draft) !== JSON.stringify(active))
   const portsBusy = view?.portsBusy && draft?.port === view.plan.port && draft?.ispPort === view.plan.ispPort
   const busyLabel = busy === 'pick' ? '选择程序' : busy && actions[busy]
+  const ruleStatus = isRuleAction(busy) ? '正在校验并更新规则…' : notice || (active
+    ? '修改自动保存，新连接立即生效。已建立的连接沿用原出口。'
+    : '修改自动保存，启动代理后生效。')
   const status = stale ? '状态未知' : view?.starting ? '正在自动连接' : view?.running ? '运行中' : view ? '未启动' : '正在读取状态'
   return <div className="sb">
     <div className="sb-row sb-head">
@@ -489,9 +590,9 @@ export function SingBox({ record }: { record: (message: string) => void }) {
         <button className="secondary sb-stop" disabled={disabled} onClick={() => setConfirm('stop')}><Square size={13}/>停止</button>
       </>}
     </div>
-    {busyLabel && <div className="sb-message" role="status">正在{busyLabel}…</div>}
+    {busyLabel && !(isRuleAction(busy) && panel === 'rules') && <div className="sb-message" role="status">正在{busyLabel}…</div>}
     {active?.tun && view?.ipv6 && <Ipv6Status health={view.ipv6}/>}
-    {(error || notice) && <div className="sb-message" ref={feedback} role={error || view?.startupError ? 'alert' : 'status'}>{error || notice}</div>}
+    {panel !== 'rules' && (error || notice) && <div className="sb-message" ref={feedback} role={error || view?.startupError ? 'alert' : 'status'}>{error || notice}</div>}
     {view?.readOnly && <p>开发模式仅显示状态。请在打包后的 NetDock 桌面应用中导入和启动。</p>}
     {view && draft && <fieldset disabled={disabled} aria-busy={!!busy}>
       {!catalog ? <Source found={view.sourceFound} request={action => request(action)}/> : <>
@@ -499,21 +600,21 @@ export function SingBox({ record }: { record: (message: string) => void }) {
         <div className="sb-tabs" role="group" aria-label="代理方案">
           {(Object.keys(panels) as Panel[]).map(id => <button key={id} aria-pressed={panel === id} onClick={() => setPanel(id)}>{panels[id]}</button>)}
         </div>
-        {panel === 'nodes' && <Routes catalog={catalog} draft={draft} update={update} running={active}
+        {panel === 'nodes' && <Routes catalog={catalog} draft={draft} update={switchLine} running={active} missing={view.missing}
           create={()=>{setCreate(true);setPanel('subs')}} refresh={()=>setConfirm('refresh')}/>}
         {panel === 'subs' && <SubscriptionPanel revision={revision} createOnOpen={create} created={()=>setCreate(false)}
           onSave={(group,refresh)=>manageGroup(refresh?'editAndRefresh':'editGroup',group)}
           onRefresh={group=>manageGroup(group?'updateOne':'refresh',group)}/>}
-        {panel === 'overview' && <Overview draft={draft} catalog={catalog} sites={view.ispSites} update={update} open={setPanel}/>}
+        {panel === 'overview' && <Overview draft={draft} catalog={catalog} sites={view.ispSites} update={updateRules} open={setPanel}/>}
         {panel === 'rules' && <>
           {draft.routeMode !== 'rule' && <div className="sb-message">当前为{modes[draft.routeMode]}，常规入口不使用自定义规则。
             <button className="link" onClick={() => update({routeMode:'rule'})}>切回规则分流</button></div>}
-          <RouteRules ispSites={view.ispSites} plan={draft} catalog={catalog} update={update} openApps={() => setPanel('apps')}/>
+          <RouteRules ispSites={view.ispSites} plan={draft} catalog={catalog} update={updateRules} status={ruleStatus} error={error} openApps={() => setPanel('apps')}/>
         </>}
         {panel === 'apps' && <>
           <Toggle label="启用 TUN 白名单" enabled={draft.tun} change={tun => update({ tun })}/>
           {draft.tun && <div className="sb-app-summary"><span>浏览器 <b>按网站分流</b></span><SteamPolicy/><span>未选中应用 <b>直连</b></span></div>}
-          <AppRules draft={draft} update={update} pick={pick}/>
+          <AppRules draft={draft} update={updateRules} pick={pick}/>
         </>}
         {panel === 'settings' && <>
           <Modes draft={draft} update={update} open={setPanel}/>
@@ -551,26 +652,27 @@ export function SingBox({ record }: { record: (message: string) => void }) {
           </details>
         </>}
       </>}
-      {catalog &&
+      {catalog && (panel !== 'rules' || !active || dirty || pending) &&
         <div className="sb-bar">
           {portsBusy && <button className="sb-risk" onClick={() => setPanel('settings')}><CircleAlert size={15}/>端口已占用，请修改入口或退出原代理。<ChevronRight size={14}/></button>}
           {invalid && <div role="alert">{invalid}</div>}
           <div className="sb-row">
-            <span className="grow"><small>{busyLabel ? '正在' + busyLabel + '…' : dirty ? '修改待保存' : pending ? '有更新，重启生效' : ''}</small>
+            <span className="grow"><small>{busyLabel ? '正在' + busyLabel + '…' : reason ? reason+'，需重启' : dirty ? '修改待保存' : pending ? '有设置待应用' : ''}</small>
               {selection(catalog, draft).insecure && <button className="sb-risk" title="所选线路包含跳过证书验证的节点，点击查看" onClick={() => setPanel('settings')}>
                 <ShieldAlert size={15}/>{draft.acceptInsecure ? '已跳过证书验证' : '证书风险待确认'}
               </button>}
               {dirty && <button className="link" onClick={() => update(view.plan)}>撤销修改</button>}</span>
             <button className="secondary" disabled={!!invalid} onClick={() => request('check', draft)}><FileCheck2 size={15}/>校验</button>
-            <button className="secondary" disabled={!!invalid} onClick={() => request('save', draft)}>保存</button>
-            <button className="primary" disabled={!!invalid || stale || !!portsBusy} onClick={() => setConfirm('start')}>
-              <Play size={14}/>{active ? '应用并重启' : '启动代理'}
-            </button>
+            {(!active || reason) && <button className="secondary" disabled={!!invalid} onClick={() => request('save', draft)}>保存</button>}
+            {(!active || pending || dirty) && <button className="primary" disabled={!!invalid || stale || !!portsBusy}
+              onClick={() => setConfirm(active && !reason ? 'apply' : 'start')}>
+              <Play size={14}/>{active ? reason ? '应用并重启' : '保存并应用' : '启动代理'}
+            </button>}
           </div>
         </div>
       }
     </fieldset>}
-    {confirm && view && draft && <ConfirmDialog action={confirm} draft={draft} view={view}
+    {confirm && view && draft && <ConfirmDialog action={confirm} draft={(confirm==='node'||confirm==='isp') && line ? line : draft} view={view}
       cancel={() => setConfirm(undefined)} submit={plan => request(confirm, plan)}/>}
   </div>
 }

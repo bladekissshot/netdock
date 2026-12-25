@@ -16,7 +16,7 @@ const FIELDS: [(&str, &str); 6] = [
     ("rule_set", "set"),
 ];
 const INVALID: &str = "导入规则和模板不匹配，请核对 plan.json 的 baseRules，或从原模板恢复";
-fn field(kind: &str) -> Option<&'static str> {
+pub(super) fn field(kind: &str) -> Option<&'static str> {
     FIELDS.iter().find(|(_, k)| *k == kind).map(|(k, _)| *k)
 }
 
@@ -176,12 +176,14 @@ fn rebuild(source: &Value, rows: &[&BaseRule]) -> Result<Vec<Value>> {
     Ok(result)
 }
 
-pub(super) fn apply(cfg: &mut Value, plan: &Plan) -> Result<()> {
-    let Some(rows) = &plan.base_rules else {
-        return Ok(());
-    };
+pub(super) fn apply(
+    cfg: &mut Value,
+    plan: &Plan,
+    mut live: Option<&mut super::live::Sets>,
+) -> Result<()> {
     let (original, _) = describe(cfg)?;
-    if rows == &original {
+    let rows = plan.base_rules.as_ref().unwrap_or(&original);
+    if rows == &original && live.is_none() {
         return Ok(());
     }
     if rows.len() > 10000 || rows.windows(2).any(|pair| pair[0].slot > pair[1].slot) {
@@ -201,7 +203,7 @@ pub(super) fn apply(cfg: &mut Value, plan: &Plan) -> Result<()> {
     let native = array(&cfg["route"]["rules"])?;
     for (slot, group) in slots {
         let next = edited.remove(&slot).unwrap_or_default();
-        if group == next {
+        if group == next && live.is_none() {
             continue;
         }
         // The fixed listener is the app-rule insertion point and must never
@@ -210,6 +212,9 @@ pub(super) fn apply(cfg: &mut Value, plan: &Plan) -> Result<()> {
             .iter()
             .any(|x| matches!(x.kind.as_str(), "private" | "fixed"))
         {
+            if group == next {
+                continue;
+            }
             return Err(INVALID.into());
         }
         let old = &native[slot];
@@ -219,9 +224,15 @@ pub(super) fn apply(cfg: &mut Value, plan: &Plan) -> Result<()> {
         }) || (old.get("port").is_some() || old.get("network").is_some())
             && group[0].kind != "udp"
         {
+            if group == next {
+                continue;
+            }
             return Err("含复合条件的规则请在模板中编辑".into());
         }
-        let new = rebuild(old, &next)?;
+        let new = match live.as_deref_mut() {
+            Some(sets) => sets.base(slot, &group, &next, predicate(old))?,
+            None => rebuild(old, &next)?,
+        };
         replacements.push((slot, old.clone(), predicate(old), new));
     }
     let mut route = Vec::new();

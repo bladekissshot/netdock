@@ -107,6 +107,7 @@ pub fn initial(source: &Snapshot) -> Result<Plan, String> {
         .flatten()
         .filter_map(|p| p.as_str())
         .map(|path| AppRule {
+            enabled: true,
             path: path.into(),
             target: "isp".into(),
         })
@@ -114,6 +115,7 @@ pub fn initial(source: &Snapshot) -> Result<Plan, String> {
     for name in ["codex.exe", "telegram.exe"] {
         if !plan.apps.iter().any(|a| a.path.eq_ignore_ascii_case(name)) {
             plan.apps.push(AppRule {
+                enabled: true,
                 path: name.into(),
                 target: "normal".into(),
             });

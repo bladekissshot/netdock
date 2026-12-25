@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 
 export type Target = 'normal' | 'isp' | 'direct' | 'block'
-export type AppRule = { path: string; target: Target }
+export type AppRule = { path: string; target: Target; enabled: boolean }
 export type DomainRule = { suffix: string; target: Target; kind: 'suffix' | 'full' | 'keyword' | 'ip' | 'regex'; enabled: boolean }
 export type BaseRule = {
   slot: number; value: string; target: Target; enabled: boolean
@@ -41,9 +41,10 @@ export type BoxView = BoxSummary & {
   ispSites: string[]
   catalog: Catalog | null; plan: Plan; autoConnect: boolean; active: Plan | null
   version: string; notice: string; sourceFound: boolean; readOnly: boolean; portsBusy: boolean; cancelled?: boolean
-  needsRestart: boolean
+  needsRestart: boolean; wininet: boolean; missing: {node:string[]; isp:string[]} | null
 }
-export type Action = 'view' | 'import' | 'choose' | 'save' | 'check' | 'start' | 'stop' | 'test' | 'status' | 'folder' | 'reload' | 'refresh' | 'enableStartup' | 'disableStartup' | 'ping'
+export type RuleAction = 'apps' | 'domains' | 'baseRules'
+export type Action = RuleAction | 'apply' | 'node' | 'isp' | 'routeMode' | 'ipv6Mode' | 'view' | 'import' | 'choose' | 'save' | 'check' | 'start' | 'stop' | 'test' | 'status' | 'folder' | 'reload' | 'refresh' | 'enableStartup' | 'disableStartup' | 'ping'
 export async function box(action: Action | 'updateOne' | 'editGroup' | 'editAndRefresh', plan?: Plan, group?: Subscription): Promise<BoxView> {
   return invoke('singbox', { action, plan: plan ?? null, group: group ?? null })
 }

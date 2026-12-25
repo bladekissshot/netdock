@@ -269,6 +269,52 @@ pub fn apply(root: &Path, plan: &Plan) -> Result<(), String> {
     }
     Ok(())
 }
+// Change a lease in place, retaining the settings from before NetDock
+// took ownership. Never reclaim Windows settings edited by another app.
+pub(super) fn change(root: &Path, from: &Plan, to: &Plan) -> Result<(), String> {
+    let was = from.clear_proxy || from.system_proxy;
+    let take = to.clear_proxy || to.system_proxy;
+    if !was {
+        return if take { apply(root, to) } else { Ok(()) };
+    }
+    if !owned(root) {
+        return Err("Windows 代理已被其他程序修改，请先刷新状态".into());
+    }
+    if !take {
+        return if restore(root)? {
+            Ok(())
+        } else {
+            Err(ACCESS.into())
+        };
+    }
+    preflight()?;
+    let path = root.join(LEASE);
+    let mut lease: Lease = storage::read(&path)?;
+    let next = proxy_values(&lease.old, to)?;
+    if next == lease.applied {
+        return Ok(());
+    }
+    let key = settings()?;
+    if Proxy::read(&key)? != lease.applied {
+        return Err(ACCESS.into());
+    }
+    let prior = std::mem::replace(&mut lease.applied, next);
+    storage::save(&path, &lease)?;
+    if let Err(error) = lease.applied.write(&key) {
+        let now = Proxy::read(&key)?;
+        if (now.server == prior.server || now.server == lease.applied.server)
+            && (now.enabled == prior.enabled || now.enabled == lease.applied.enabled)
+            && (now.bypass == prior.bypass || now.bypass == lease.applied.bypass)
+        {
+            prior.write(&key)?;
+        }
+        lease.applied = prior;
+        storage::save(&path, &lease)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub fn owned(root: &Path) -> bool {
     let Ok(lease) = storage::read::<Lease>(&root.join(LEASE)) else {
         return false;

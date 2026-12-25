@@ -1,8 +1,10 @@
 use super::{
+    fallback,
     import::{self, Snapshot},
-    fallback, office, runtime, startup, steam, storage, subscriptions, system, Plan,
+    office, runtime, startup, steam, storage, subscriptions, system, Plan,
 };
 use crate::{bindings, oc, BindingAccess};
+use import::pool::{unsafe_tls, Pool};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -14,6 +16,7 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 
+const TLS: &str = "所选线路包含跳过 TLS 证书验证的节点，请先在接入设置确认或换线";
 const BUSY: &str = "sing-box 正在执行其他操作，请稍后重试";
 const OFF: &str = "请先停止托管代理再更新配置文件";
 const DEV: &str = "请使用打包后的 Windows 桌面应用";
@@ -26,6 +29,7 @@ struct Active {
     id: uuid::Uuid,
     sample: startup::Sample,
     running: runtime::Running,
+    rules: runtime::live::Session,
     ipv6: Option<fallback::Session>,
     plan: Plan,
     config: Value,
@@ -39,7 +43,7 @@ struct State {
     source: Option<Snapshot>,
     plan: Plan,
     active: Option<Active>,
-    needs_restart: bool,
+    missing: Value,
     notice: String,
 }
 fn root(app: &AppHandle) -> Result<PathBuf, String> {
@@ -68,7 +72,8 @@ pub fn choose_app(app: &AppHandle) -> Result<Option<String>, String> {
 }
 
 pub(super) fn compile(source: &Snapshot, plan: &Plan) -> Result<Value, String> {
-    let mut cfg = import::compile(source, plan)?;
+    let mut sets = import::live::Sets::default();
+    let mut cfg = import::compile_with(source, plan, Some(&mut sets))?;
     let mut company = String::new();
     if plan.codex_isp || plan.codex_api {
         if !plan.tun || plan.codex_isp == plan.codex_api {
@@ -76,6 +81,7 @@ pub(super) fn compile(source: &Snapshot, plan: &Plan) -> Result<Value, String> {
         }
         company = crate::codex::company_host()?;
         install_codex_rules(&mut cfg, &company, plan.codex_isp)?;
+        provider_selector(&mut cfg, &mut sets, plan.codex_isp)?;
     } else {
         let rules = web_rules(&mut cfg)?;
         cfg["route"]["rules"]
@@ -85,26 +91,19 @@ pub(super) fn compile(source: &Snapshot, plan: &Plan) -> Result<Value, String> {
     }
     // User-pinned sites have the same priority as account sites, including
     // when a different mode is selected for the explicit normal listener.
-    let mut suffixes = json!(ISP_WEB_DOMAINS);
-    let mut hosts = Vec::new();
-    for rule in plan
-        .domains
-        .iter()
-        .filter(|r| r.enabled && r.target == "isp")
-    {
-        match rule.kind.as_str() {
-            "suffix" => suffixes.as_array_mut().unwrap().push(json!(rule.suffix)),
-            "full" => hosts.push(rule.suffix.as_str()),
-            _ => {}
-        }
-    }
+    sets.add(
+        import::live::OFFICE,
+        vec![office::candidates(plan, &source.oc_domains, &company)],
+    );
+    sets.install(&mut cfg, plan)?;
     for section in ["route", "dns"] {
-        for rule in cfg[section]["rules"].as_array_mut().ok_or(NO_SOURCE)? {
-            if rule["domain_suffix"] == json!(ISP_WEB_DOMAINS) {
-                rule["domain_suffix"] = suffixes.clone();
-                if !hosts.is_empty() {
-                    rule["domain"] = json!(hosts);
-                }
+        let rules = cfg[section]["rules"].as_array_mut().ok_or(NO_SOURCE)?;
+        for i in (0..rules.len()).rev() {
+            if rules[i]["domain_suffix"] == json!(ISP_WEB_DOMAINS) {
+                let mut pinned = rules[i].clone();
+                pinned.as_object_mut().unwrap().remove("domain_suffix");
+                pinned["rule_set"] = json!([import::live::PINNED]);
+                rules.insert(i + 1, pinned);
             }
         }
     }
@@ -113,7 +112,7 @@ pub(super) fn compile(source: &Snapshot, plan: &Plan) -> Result<Value, String> {
         if plan.apps.is_empty() && !plan.codex_isp && !plan.codex_api {
             return Err("应用 TUN 至少需要一条进程规则".into());
         }
-        restrict_tun(&mut cfg, &plan.apps, import::BROWSERS)?;
+        restrict_tun(&mut cfg, &[], import::BROWSERS)?;
         if plan.system_proxy {
             cfg["inbounds"].as_array_mut().ok_or(NO_SOURCE)?.push(json!({
                 "type":"mixed","tag":"wininet","listen":system::MANAGED_IP,"listen_port":plan.port
@@ -151,9 +150,12 @@ fn udp_reentry_guard() -> Value {
 }
 
 fn restrict_tun(cfg: &mut Value, apps: &[super::AppRule], browsers: &str) -> Result<(), String> {
+    let has_live_apps = cfg["route"]["rule_set"]
+        .as_array()
+        .is_some_and(|sets| sets.iter().any(|s| s["tag"] == import::live::ALLOWED));
     let mut allowed = vec![browsers.to_owned()];
     for app in apps {
-        if app.target != "direct" {
+        if app.enabled && app.target != "direct" {
             allowed.push(import::pattern(&app.path)?);
         }
     }
@@ -178,6 +180,12 @@ fn restrict_tun(cfg: &mut Value, apps: &[super::AppRule], browsers: &str) -> Res
         {"inbound":["app-tun","wininet"]},{"process_path_regex":allowed,"invert":true}
     ],"outbound":"direct"}),
     );
+    if has_live_apps {
+        rules[web]["rules"]
+            .as_array_mut()
+            .ok_or(NO_SOURCE)?
+            .push(json!({"rule_set":[import::live::ALLOWED],"invert":true}));
+    }
     cfg["route"]["find_process"] = json!(true);
 
     // Windows DNS Client often owns the socket instead of the caller.
@@ -274,6 +282,44 @@ fn web_rules(cfg: &mut Value) -> Result<Vec<Value>, String> {
     Ok(priority)
 }
 
+// Keep the account-site and fixed-inlet policies independent of the
+// desktop provider. Its selector is changed only in the verified switch
+// transaction after the desktop has closed.
+fn provider_selector(
+    cfg: &mut Value,
+    sets: &mut import::live::Sets,
+    subscription: bool,
+) -> Result<(), String> {
+    let selected = if subscription { "isp" } else { "proxy" };
+    cfg["outbounds"]
+        .as_array_mut()
+        .ok_or(NO_SOURCE)?
+        .push(json!({
+            "type":"selector","tag":"nd-provider","outbounds":["isp","proxy"],
+            "default":selected,"interrupt_exist_connections":true
+        }));
+    let mut apps = vec![CODEX_EXE, CODEX_PACKAGE];
+    if subscription {
+        apps.push(SKYDIVE_SUBSCRIPTION);
+    }
+    sets.add("nd-live-provider", vec![json!({"process_path_regex":apps})]);
+    for r in cfg["route"]["rules"].as_array_mut().ok_or(NO_SOURCE)? {
+        let desktop = r["process_path_regex"][0] == CODEX_EXE;
+        if desktop {
+            r.as_object_mut()
+                .ok_or(NO_SOURCE)?
+                .remove("process_path_regex");
+            r["rule_set"] = json!(["nd-live-provider"]);
+        }
+        if (desktop || r["process_path_regex"][0] == PROBE_EXE) && r["outbound"] == selected {
+            r["outbound"] = json!("nd-provider");
+        }
+    }
+    Ok(())
+}
+
+const PROBE_EXE: &str = r"(?i)(^|\\)netdock\.exe$";
+
 fn install_codex_rules(cfg: &mut Value, company: &str, subscription: bool) -> Result<(), String> {
     if !subscription && company.is_empty() {
         return Err("未找到公司 API 网关，未启用普通代理分流".into());
@@ -303,7 +349,7 @@ fn install_codex_rules(cfg: &mut Value, company: &str, subscription: bool) -> Re
     }
     priority.push(json!({"process_path_regex":app,"outbound":outbound}));
     // The desktop's native, account-free test socket follows the same route.
-    priority.push(json!({"inbound":["app-tun"],"process_path_regex":[r"(?i)(^|\\)netdock\.exe$"],"network":"tcp","port":443,"outbound":outbound}));
+    priority.push(json!({"inbound":["app-tun"],"process_path_regex":[PROBE_EXE],"network":"tcp","port":443,"outbound":outbound}));
     priority.extend(web);
     // Shell clients use the fixed listener. Imported direct rules must not
     // divert their public HTTP requests before the original fixed rule.
@@ -385,6 +431,7 @@ fn set_codex_mode(plan: &mut Plan, subscription: bool) {
         plan.apps.insert(
             0,
             super::AppRule {
+                enabled: true,
                 path: name.into(),
                 target: if subscription { "isp" } else { "normal" }.into(),
             },
@@ -437,7 +484,7 @@ pub(crate) fn with_codex_route<T>(
         return work(current);
     }
     let saved = state.plan.clone();
-    let pending = state.needs_restart;
+    let pending = state.missing.clone();
     let previous = state
         .active
         .as_ref()
@@ -449,7 +496,37 @@ pub(crate) fn with_codex_route<T>(
     if crate::codex::cancelled(app) {
         return Err("操作已取消".into());
     }
-    let started = state.activate(&dir, plan, &cfg, app);
+    let hot = previous.as_ref().is_some_and(|(old, prior)| {
+        let mut changed = old.clone();
+        set_codex_mode(&mut changed, subscription);
+        old.tun
+            && (old.codex_api || old.codex_isp)
+            && changed == plan
+            && prior["route"]["rules"] == cfg["route"]["rules"]
+            && prior["inbounds"] == cfg["inbounds"]
+            && prior["dns"] == cfg["dns"]
+            && prior["outbounds"]
+                .as_array()
+                .zip(cfg["outbounds"].as_array())
+                .is_some_and(|(a, b)| {
+                    a.iter()
+                        .filter(|o| o["tag"] != "nd-provider")
+                        .eq(b.iter().filter(|o| o["tag"] != "nd-provider"))
+                })
+    });
+    let started = if hot {
+        state.active.as_mut().ok_or(NO_SOURCE)?.update(
+            &dir,
+            plan.clone(),
+            &cfg,
+            "provider",
+            || storage::save(&dir.join(storage::PLAN), &plan),
+        )?;
+        state.plan = plan;
+        Ok(())
+    } else {
+        state.activate(&dir, plan, &cfg, app)
+    };
     let current = state.active.as_mut().and_then(route);
     if let (Err(error), Some(_)) = (&started, &state.active) {
         return Err(error.clone());
@@ -466,10 +543,22 @@ pub(crate) fn with_codex_route<T>(
     let mut state = controller.0.lock().map_err(|_| BUSY)?;
     let restored = (|| -> Result<(), String> {
         let previous = previous.filter(|_| !exiting(app));
+        if hot {
+            let (plan, config) = previous.ok_or(BUSY)?;
+            state.active.as_mut().ok_or(NO_SOURCE)?.update(
+                &dir,
+                plan,
+                &config,
+                "provider",
+                || storage::save(&dir.join(storage::PLAN), &saved),
+            )?;
+            state.plan = saved;
+            return Ok(());
+        }
         state.stop_for(&dir, previous.as_ref().map(|(plan, _)| plan))?;
         let restore_file = storage::save(&dir.join(storage::PLAN), &saved);
         state.plan = saved;
-        state.needs_restart = pending;
+        state.missing = pending;
         if let Some((plan, config)) = previous {
             state.launch(&dir, plan, &config)?;
         }
@@ -491,13 +580,6 @@ pub(crate) fn with_codex_route<T>(
             ))
         }
     }
-}
-fn unsafe_tls(config: &Value) -> bool {
-    config["outbounds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|o| o["tls"]["insecure"] == true)
 }
 fn probe(plan: &Plan, config: &Value) -> String {
     let (normal, fixed) = thread::scope(|s| {
@@ -534,6 +616,112 @@ fn probe(plan: &Plan, config: &Value) -> String {
     format!("常规入口 {normal} · ISP 入口 {fixed}。{route}。{landing}。")
 }
 
+fn unavailable(missing: &Value, key: &str, id: &str) -> bool {
+    missing[key]
+        .as_array()
+        .is_some_and(|v| v.iter().any(|item| item == id))
+}
+
+impl Active {
+    fn wininet(&self) -> bool {
+        self.config["inbounds"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|i| i["tag"] == "wininet"))
+    }
+
+    fn update(
+        &mut self,
+        dir: &Path,
+        plan: Plan,
+        next: &Value,
+        action: &str,
+        persist: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !self.running.alive() {
+            return Err("内核已退出，请刷新状态".into());
+        }
+        let mut changes = vec![];
+        let out = self.config["outbounds"].as_array().ok_or(NO_SOURCE)?;
+        for (lane, group) in [
+            ("node", "proxy"),
+            ("isp", "isp"),
+            ("provider", "nd-provider"),
+        ] {
+            if action != lane && (action != "apply" || lane == "provider") {
+                continue;
+            }
+            let (index, entry) = out
+                .iter()
+                .enumerate()
+                .find(|(_, o)| o["tag"] == group)
+                .ok_or(NO_SOURCE)?;
+            let old = entry["default"].as_str().ok_or(NO_SOURCE)?;
+            let selected = next["outbounds"]
+                .as_array()
+                .ok_or(NO_SOURCE)?
+                .iter()
+                .find(|o| o["tag"] == group)
+                .and_then(|o| o["default"].as_str())
+                .ok_or(NO_SOURCE)?;
+            if selected == old {
+                continue;
+            }
+            if !entry["outbounds"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == selected))
+            {
+                return Err("新线路尚未载入内核，请应用并重启".into());
+            }
+            changes.push((index, group, old.to_owned(), selected));
+        }
+        let windows = plan.system_proxy != self.plan.system_proxy
+            || plan.clear_proxy != self.plan.clear_proxy
+            || (plan.system_proxy && plan.bypass != self.plan.bypass);
+        let mut attempted = 0;
+        let mut changed_windows = false;
+        let result = (|| {
+            for (_, group, _, new) in &changes {
+                attempted += 1;
+                self.running.select(group, new)?;
+            }
+            if windows {
+                system::change(dir, &self.plan, &plan)?;
+                changed_windows = true;
+            }
+            if matches!(action, "node" | "isp") {
+                persist()
+            } else {
+                self.rules.update(&mut self.config, next, persist)
+            }
+        })();
+        if let Err(err) = result {
+            let mut restored = !changed_windows || system::change(dir, &plan, &self.plan).is_ok();
+            for (_, group, old, _) in changes[..attempted].iter().rev() {
+                restored &= self.running.select(group, old).is_ok();
+            }
+            return if restored {
+                Err(err)
+            } else {
+                Err(format!("{err}。未能确认回退结果，请核对运行状态"))
+            };
+        }
+        if !changes.is_empty() {
+            self.id = uuid::Uuid::new_v4();
+            if action != "provider" {
+                self.sample = startup::begin(plan.port);
+            }
+        }
+        for (index, _, _, new) in changes {
+            self.config["outbounds"][index]["default"] = json!(new);
+        }
+        if let Some(fallback) = &self.ipv6 {
+            fallback.change(plan.ipv6_mode);
+        }
+        self.plan = plan;
+        Ok(())
+    }
+}
+
 impl State {
     fn load(&mut self, dir: &Path) -> Result<(), String> {
         let (source, mut plan) = storage::load(dir)?;
@@ -556,15 +744,34 @@ impl State {
             }
         }
     }
+    fn needs_restart(&self, plan: &Plan) -> bool {
+        let Some(active) = &self.active else {
+            return false;
+        };
+        let prev = &active.plan;
+        plan.port != prev.port
+            || plan.isp_port != prev.isp_port
+            || plan.tun != prev.tun
+            || plan.codex_isp != prev.codex_isp
+            || plan.codex_api != prev.codex_api
+            || (plan.tun && plan.system_proxy && !active.wininet())
+            || unavailable(&self.missing, "node", &plan.node)
+            || unavailable(&self.missing, "isp", &plan.isp)
+    }
     fn view(&self, notice: String) -> Value {
         let active = self.active.as_ref().map(|a| &a.plan);
+        let mut listeners = active.cloned();
+        if let Some(own) = &mut listeners {
+            own.system_proxy = self.active.as_ref().is_some_and(Active::wininet);
+        }
         json!({"catalog":self.source.as_ref().map(|s|&s.catalog),"plan":self.plan,"active":active,
           "ispSites":ISP_WEB_DOMAINS,"autoConnect":self.preference.auto_connect,"starting":self.starting,
           "startupError":self.startup_error,"google":self.active.as_ref().and_then(|a|a.sample.get()),
           "ipv6":self.active.as_ref().and_then(|a|a.ipv6.as_ref()).map(|s|s.view()),
-          "running":active.is_some(),"needsRestart":active.is_some() && self.needs_restart,"notice":if notice.is_empty(){&self.notice}else{&notice},
+          "running":active.is_some(),"needsRestart":self.needs_restart(&self.plan),
+          "missing":self.missing,"wininet":self.active.as_ref().is_some_and(Active::wininet),"notice":if notice.is_empty(){&self.notice}else{&notice},
           "version":if self.source.is_some(){"1.13.14"}else{""},
-          "readOnly":tauri::is_dev(),"portsBusy":system::busy(&self.plan,active),
+          "readOnly":tauri::is_dev(),"portsBusy":system::busy(&self.plan,listeners.as_ref()),
           "sourceFound":!tauri::is_dev() && system::source().is_some()})
     }
     fn reconcile(&mut self, dir: &Path) {
@@ -604,6 +811,7 @@ impl State {
     }
     fn launch(&mut self, dir: &Path, plan: Plan, config: &Value) -> Result<(), String> {
         let mut live = config.clone();
+        let rules = runtime::live::Session::prepare(dir, &mut live)?;
         let mut ipv6 = fallback::Session::prepare(&mut live, &plan)?;
         let mut running = runtime::start(
             &storage::exe(dir),
@@ -625,6 +833,7 @@ impl State {
             ipv6,
             sample: startup::begin(plan.port),
             running,
+            rules,
             plan,
             config: config.clone(),
         });
@@ -639,7 +848,7 @@ impl State {
         app: &AppHandle,
     ) -> Result<(), String> {
         if unsafe_tls(cfg) && !plan.accept_insecure {
-            return Err("所选线路包含跳过 TLS 证书验证的节点，请先在接入设置确认或换线".into());
+            return Err(TLS.into());
         }
         if plan.system_proxy || plan.clear_proxy {
             system::preflight()?;
@@ -684,8 +893,87 @@ impl State {
         }
         self.startup_error = false;
         self.plan = plan;
-        self.needs_restart = false;
+        self.missing = Value::Null;
         Ok(())
+    }
+
+    fn edit_live(&mut self, dir: &Path, action: &str, edit: Plan) -> Result<String, String> {
+        let source = self.source.as_ref().ok_or(NO_SOURCE)?;
+        let merge = |plan: &mut Plan| match action {
+            "node" | "isp" => {
+                if action == "node" {
+                    plan.node.clone_from(&edit.node)
+                } else {
+                    plan.isp.clone_from(&edit.isp)
+                }
+                plan.accept_insecure = edit.accept_insecure;
+            }
+            "routeMode" => plan.route_mode.clone_from(&edit.route_mode),
+            "ipv6Mode" => plan.ipv6_mode = edit.ipv6_mode,
+            "domains" => plan.domains.clone_from(&edit.domains),
+            "baseRules" => plan.base_rules.clone_from(&edit.base_rules),
+            "apps" => {
+                plan.apps.clone_from(&edit.apps);
+                if plan.codex_isp || plan.codex_api {
+                    set_codex_mode(plan, plan.codex_isp);
+                }
+            }
+            _ => unreachable!(),
+        };
+        let mut saved = self.plan.clone();
+        merge(&mut saved);
+        system::normalize(&mut saved)?;
+        let persist = || storage::save(&dir.join(storage::PLAN), &saved);
+        // The running core already validated the pool. Avoid launching even
+        // a separate check process on the common node-switch path.
+        if matches!(action, "node" | "isp") {
+            let cfg = json!({"outbounds": Pool::new(source)?.compile(&saved)?});
+            if unsafe_tls(&cfg) && !saved.accept_insecure {
+                return Err(TLS.into());
+            }
+            let active = self.active.as_mut().ok_or("代理已停止，请刷新状态")?;
+            let mut applied = active.plan.clone();
+            merge(&mut applied);
+            active.update(dir, applied, &cfg, action, persist)?;
+            self.plan = saved;
+            return Ok("线路已切换，新连接使用新出口。".into());
+        }
+        let cfg = compile(source, &saved)?;
+        let exe = storage::exe(dir);
+        fallback::check(&exe, &cfg, &saved)?;
+        let notice = if let Some(active) = &mut self.active {
+            let mut applied = active.plan.clone();
+            merge(&mut applied);
+            system::normalize(&mut applied)?;
+            // A pending node change or subscription refresh must never be
+            // activated by a rule edit. Only the inline predicates are copied.
+            let mut candidate = applied.clone();
+            candidate.node.clone_from(&saved.node);
+            candidate.isp.clone_from(&saved.isp);
+            let other;
+            let next = if candidate == saved {
+                &cfg
+            } else {
+                other = compile(source, &candidate)?;
+                fallback::check(&exe, &other, &candidate)?;
+                &other
+            };
+            active.update(dir, applied, next, action, persist)?;
+            if action == "ipv6Mode" {
+                "IPv6 设置已更新。"
+            } else if action == "routeMode" {
+                "路由模式已切换，新连接生效。"
+            } else if action == "domains" && active.plan.route_mode != "rule" {
+                "已保存。当前常规入口未开启规则分流。"
+            } else {
+                "规则已更新，新连接立即生效。"
+            }
+        } else {
+            persist()?;
+            "已保存，启动代理后生效。"
+        };
+        self.plan = saved;
+        Ok(notice.into())
     }
 
     fn connect_on_open(&mut self, app: &AppHandle, dir: &Path) -> Result<(), String> {
@@ -746,7 +1034,7 @@ pub fn handle(
         return Err("sing-box 正在自动连接，请稍后再操作".into());
     }
     if state.active.as_ref().is_some_and(|a| a.plan.codex_isp)
-        && matches!(action, "stop" | "start")
+        && action == "stop"
         && !crate::codex::in_company_mode()
     {
         return Err("请先切回公司 API，避免在订阅会话运行时重启或停止代理".into());
@@ -858,13 +1146,23 @@ pub fn handle(
                     if exiting(app) {
                         return Err(BUSY.into());
                     }
-                    let cfg = import::compile(&source, &saved)?;
+                    let cfg = compile(&source, &saved)?;
+                    let missing = if let Some(active) = &state.active {
+                        Pool::new(&source)?.missing(&active.config)
+                    } else {
+                        Value::Null
+                    };
                     runtime::check(&storage::exe(&dir), &cfg)?;
-                    saved.accept_insecure = false;
+                    if unavailable(&missing, "node", &saved.node)
+                        || unavailable(&missing, "isp", &saved.isp)
+                        || state.active.is_none()
+                    {
+                        saved.accept_insecure = false;
+                    }
                     storage::commit(&dir, &source, &saved)?;
                     state.source = Some(source);
                     state.plan = saved;
-                    state.needs_restart = state.active.is_some();
+                    state.missing = missing;
                     Ok(msg)
                 })();
                 match updated {
@@ -875,7 +1173,10 @@ pub fn handle(
             }
             state.notice.clear();
         }
-        "check" | "save" | "start" => {
+        "domains" | "baseRules" | "apps" | "node" | "isp" | "routeMode" | "ipv6Mode" => {
+            notice = state.edit_live(&dir, action, plan.ok_or("缺少规则")?)?;
+        }
+        "check" | "save" | "start" | "apply" => {
             let mut plan = plan.ok_or("缺少代理方案")?;
             system::normalize(&mut plan)?;
             if action != "check"
@@ -902,8 +1203,29 @@ pub fn handle(
                     storage::save(&dir.join(storage::PLAN), &plan)?;
                     state.plan = plan;
                 }
-                "start" => {
-                    state.activate(&dir, plan, &cfg, app)?;
+                "start" | "apply" => {
+                    let restart = state.needs_restart(&plan);
+                    if state.active.is_some() && !restart {
+                        if unsafe_tls(&cfg) && !plan.accept_insecure {
+                            return Err(TLS.into());
+                        }
+                        let active = state.active.as_mut().unwrap();
+                        active.update(&dir, plan.clone(), &cfg, "apply", || {
+                            storage::save(&dir.join(storage::PLAN), &plan)
+                        })?;
+                        state.plan = plan;
+                        notice = "设置已应用，现有连接保持不变。".into();
+                    } else {
+                        if action == "apply" {
+                            return Err("当前内核无法直接应用这些设置，请刷新状态".into());
+                        }
+                        if state.active.as_ref().is_some_and(|a| a.plan.codex_isp)
+                            && !crate::codex::in_company_mode()
+                        {
+                            return Err("请先切回公司 API，避免在订阅会话运行时重启代理".into());
+                        }
+                        state.activate(&dir, plan, &cfg, app)?;
+                    }
                     state.notice.clear();
                 }
                 _ => notice = "内核配置检查通过。尚未测试远端连接或 TUN 驱动。".into(),
@@ -1082,6 +1404,7 @@ mod tests {
             ..Plan::default()
         };
         plan.apps.push(super::super::AppRule {
+            enabled: true,
             path: "other.exe".into(),
             target: "isp".into(),
         });
@@ -1112,6 +1435,7 @@ mod tests {
             ("manual.exe", "direct"),
         ]
         .map(|(path, target)| super::super::AppRule {
+            enabled: true,
             path: path.into(),
             target: target.into(),
         });
@@ -1451,6 +1775,7 @@ mod tests {
             .find(|out| out["tag"] == "codex-office")
             .unwrap();
         *office_out = json!({"type":"http","tag":"codex-office","server":"127.0.0.1","server_port":port(&office)});
+        let mut live_plan = None;
         let steam_client = role.starts_with("steam");
         if role == "configured" || steam_client {
             let (source, mut plan) = storage::load(&dir)?;
@@ -1466,7 +1791,21 @@ mod tests {
                 target: "isp".into(),
                 enabled: true,
             });
+            if role == "configured" && std::env::var_os("NETDOCK_CHECK_BILIBILI").is_some() {
+                let bili = plan
+                    .domains
+                    .iter_mut()
+                    .find(|d| d.suffix.contains("bilibili"))
+                    .ok_or("missing site fixture")?;
+                bili.enabled = true;
+            }
             let mut compiled = compile(&source, &plan)?;
+            fallback::check(&exe, &compiled, &plan)?;
+            cfg["outbounds"].as_array_mut().unwrap().extend([
+                json!({"type":"http","tag":"normal-direct","server":"127.0.0.1","server_port":port(&other)}),
+                compiled["outbounds"].as_array().unwrap().iter().find(|o|o["tag"]=="nd-provider").unwrap().clone()
+            ]);
+            live_plan = Some((source, plan));
             // Retain imported SRS predicates and priority. Remove network resolution
             // and use only mock transports, including the office gateway.
             let rules = compiled["route"]["rules"].as_array_mut().unwrap();
@@ -1497,6 +1836,8 @@ mod tests {
                 .unwrap()
                 .remove("auto_detect_interface");
         }
+        let mut original = cfg.clone();
+        let session = runtime::live::Session::prepare(&dir, &mut cfg)?;
         runtime::check(&exe, &cfg)?;
         drop((normal, tun));
         let mut core = runtime::start(&exe, &cfg, false, ports)?;
@@ -1657,6 +1998,95 @@ mod tests {
             check(ports[1], "www.baidu.com", true, &other);
             check(0, "member.example.invalid", false, &isp);
             check(ports[1], "www.member.example.invalid", true, &isp);
+            let (source, mut plan) = live_plan.unwrap();
+            if std::env::var_os("NETDOCK_CHECK_BILIBILI").is_some() {
+                for host in [
+                    "www.bilibili.com",
+                    "api.bilibili.com",
+                    "i0.hdslb.com",
+                    "upos-sz.bilivideo.com",
+                    "api.biliapi.net",
+                    "b23.tv",
+                ] {
+                    check(ports[0], host, false, &proxy);
+                    check(0, host, false, &proxy);
+                    check_port(ports[1], host, 443, true, &proxy);
+                }
+            }
+            let mut apply = |plan: &Plan| -> Result<(), String> {
+                let next = compile(&source, plan)?;
+                session.update(&mut original, &next, || Ok(()))?;
+                thread::sleep(Duration::from_millis(250));
+                assert!(core.alive());
+                Ok(())
+            };
+            plan.route_mode = "global".into();
+            apply(&plan)?;
+            check(ports[0], "www.baidu.com", false, &proxy);
+            check(0, "www.baidu.com", false, &other);
+            plan.route_mode = "direct".into();
+            apply(&plan)?;
+            check(ports[0], "www.google.com", false, &other);
+            check(0, "www.google.com", false, &proxy);
+            plan.route_mode = "rule".into();
+            apply(&plan)?;
+            check(ports[0], "www.baidu.com", false, &other);
+            // Same worker, real pinned core, fake outbounds only. A disabled
+            // priority must reveal the original domestic direct policy.
+            plan.domains
+                .retain(|d| d.suffix == "member.example.invalid");
+            plan.domains.insert(
+                0,
+                super::super::DomainRule {
+                    kind: "keyword".into(),
+                    suffix: "bilibili.com".into(),
+                    target: "normal".into(),
+                    enabled: true,
+                },
+            );
+            apply(&plan)?;
+            for inlet in [ports[0], 0, ports[1]] {
+                check(inlet, "www.bilibili.com", inlet == ports[1], &proxy);
+            }
+            plan.domains[0].enabled = false;
+            apply(&plan)?;
+            check(0, "www.bilibili.com", false, &other);
+            check(0, "member.example.invalid", false, &isp);
+            plan.domains[0].enabled = true;
+            plan.domains.insert(
+                0,
+                super::super::DomainRule {
+                    kind: "full".into(),
+                    suffix: "www.bilibili.com".into(),
+                    target: "direct".into(),
+                    enabled: true,
+                },
+            );
+            apply(&plan)?;
+            check(0, "www.bilibili.com", false, &other);
+            check(0, "api.bilibili.com", false, &proxy);
+            plan.domains.swap(0, 1);
+            apply(&plan)?;
+            check_port(ports[1], "www.bilibili.com", 443, true, &proxy);
+            let base = plan.base_rules.as_mut().unwrap();
+            for row in base
+                .iter_mut()
+                .filter(|r| r.kind == "set" && r.value == "geosite-cn")
+            {
+                row.target = "normal".into();
+            }
+            apply(&plan)?;
+            check(0, "www.baidu.com", false, &proxy);
+            plan.apps.push(super::super::AppRule {
+                enabled: true,
+                path: client.to_string_lossy().into_owned(),
+                target: "direct".into(),
+            });
+            apply(&plan)?;
+            check(ports[0], "www.google.com", false, &other);
+            plan.apps.last_mut().unwrap().enabled = false;
+            apply(&plan)?;
+            check(ports[0], "www.google.com", false, &proxy);
         } else {
             check(
                 0,
@@ -1733,6 +2163,7 @@ mod tests {
             ipv6: None,
             sample: Default::default(),
             running: runtime::start(&exe, &cfg, false, [plan.port, plan.isp_port])?,
+            rules: Default::default(),
             plan,
             config: cfg,
         };

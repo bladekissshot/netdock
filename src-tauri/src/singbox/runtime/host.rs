@@ -205,11 +205,12 @@ pub(super) fn launch(
             return Err("等待 sing-box 监听超时".into());
         }
         match available(&channel) {
-            Some(0) => thread::sleep(TICK),
+            Some(n) if n < control::FRAME as u32 => thread::sleep(TICK),
             Some(_) => {
-                let mut ack = [0];
-                if channel.read_exact(&mut ack).is_ok() && ack == [1] {
+                let mut ack = Zeroizing::new([0; control::FRAME]);
+                if channel.read_exact(&mut *ack).is_ok() && ack[0] == 1 {
                     return Ok(Running {
+                        control: control::Controller::decode(&ack),
                         process,
                         channel: Some(channel),
                     });
@@ -295,12 +296,22 @@ fn run(id: Uuid) -> Result<(), String> {
             return Err(CORE_EXIT.into());
         }
         if !ready {
-            let bound = listening(core.child.id(), ports, managed);
+            let bound = listening(core.child.id(), ports, managed)
+                && core
+                    .control
+                    .as_ref()
+                    .is_none_or(|api| api.bound(core.child.id()));
             if bound && (!tun || tun_up()) {
                 if tun {
                     super::super::ipv6::on_tun_ready();
                 }
-                if pipe.write_all(&[1]).is_err() {
+                if pipe
+                    .write_all(&*control::Controller::ack(
+                        core.control.as_ref(),
+                        core.child.id(),
+                    ))
+                    .is_err()
+                {
                     break;
                 }
                 ready = true;

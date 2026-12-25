@@ -42,7 +42,7 @@
 .rr th:first-child,.rr td:first-child { width:50px; text-align:center; color:#72849c }
 .rr th:nth-child(3) { width:98px }
 .rr th:nth-child(4) { width:108px }
-.rr th:nth-child(5) { width:154px }
+.rr th:nth-child(5) { width:166px }
 .rr td:nth-child(2) { font-size:13px; color:#243957 }
 .rr tr:last-child td { border-bottom:0 }
 .rr tr:hover td { background:#f8fbfe }
@@ -51,12 +51,19 @@
 .rr option { color:#19263d; background:white }
 .rr td .link,.rr-foot .link { font-size:12px }
 .rr-actions { gap:1px }
-.rr-actions input { width:15px; height:15px; margin:0 7px 0 0; accent-color:var(--blue); cursor:pointer }
+.rr .rr-actions .icon { width:27px; height:28px }
+.rr-switch { padding:4px 2px; flex-shrink:0 }
+.rr-switch .switch { width:30px; padding:2px; transition:background .15s }
+.rr-switch .switch::after { width:13px; height:13px }
+.rr-switch[aria-checked=true] .switch::after { transform:translateX(13px) }
+.rr-status { font-size:12px; color:#476787; margin:0 0 8px }
+.rr-status[role=alert] { color:#b33d41 }
 .rr-actions .rr-delete:hover,.rr-actions .rr-delete.link { color:#b03040;background:#fff3f5 }
 .rr-muted td:not(:last-child) { opacity:.5 }
 .rr-locked { gap:4px; color:#8291a8 }
 .rr-value { gap:6px }
 .rr-value span[title] { overflow-wrap:anywhere; word-break:break-word }
+.rr-expression { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden }
 .rr mark { background:#fff0ae; color:inherit }
 .rr-extra { flex-shrink:0; padding:1px 5px; font-size:11px; border-radius:4px; background:#e7efff; color:#275ac7 }
 .rr .rr-path { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; direction:rtl; text-align:left; font-size:11px }
@@ -78,9 +85,9 @@
   .rr th:first-child,.rr td:first-child {width:36px}
   .rr th:nth-child(3) {width:72px}
   .rr th:nth-child(4) {width:84px}
-  .rr th:nth-child(5) {width:113px}
+  .rr th:nth-child(5) {width:130px}
   .rr .rr-dest {width:76px;padding:4px 5px}
-  .rr-actions .icon {width:20px}
+  .rr .rr-actions .icon {width:20px}
   .rr td:nth-child(2) {font-size:12px}
   .rr .sb-search input {font-size:12px}
 }

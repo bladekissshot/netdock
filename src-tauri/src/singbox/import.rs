@@ -1,6 +1,8 @@
 //! Read-only adapter for the v2rayN 7.22.x SQLite schema and its active sing-box
 //! route/DNS template. Only catalog is intended for IPC. The rest contains secrets.
 use super::{BaseRule, Plan};
+pub(super) mod live;
+pub(super) mod pool;
 mod routes;
 use regex::{Regex, RegexBuilder};
 pub use routes::materialize;
@@ -795,6 +797,14 @@ fn outbounds(snapshot: &Snapshot, plan: &Plan) -> Result<Vec<Value>> {
 }
 
 pub fn compile(snapshot: &Snapshot, plan: &Plan) -> Result<Value> {
+    compile_with(snapshot, plan, None)
+}
+
+pub(super) fn compile_with(
+    snapshot: &Snapshot,
+    plan: &Plan,
+    mut live: Option<&mut live::Sets>,
+) -> Result<Value> {
     if plan.port == plan.isp_port || plan.port == 0 || plan.isp_port == 0 {
         return Err("请指定两个不同的有效端口".into());
     }
@@ -804,7 +814,11 @@ pub fn compile(snapshot: &Snapshot, plan: &Plan) -> Result<Value> {
     let mut normalized = plan.clone();
     normalize_domains(&mut normalized)?;
     let plan = &normalized;
-    let mut out = outbounds(snapshot, plan)?;
+    let mut out = if live.is_some() {
+        pool::Pool::new(snapshot)?.compile(plan)?
+    } else {
+        outbounds(snapshot, plan)?
+    };
     let mut config = json!({"dns":snapshot.template["dns"],"route":snapshot.template["route"]});
     config["log"] = json!({"level":"warn"});
     config["inbounds"] = json!([
@@ -812,7 +826,7 @@ pub fn compile(snapshot: &Snapshot, plan: &Plan) -> Result<Value> {
         {"type":"mixed","tag":"fixed","listen":"127.0.0.1","listen_port":plan.isp_port}
     ]);
     let mut rules = Vec::new();
-    if plan.route_mode == "direct" {
+    if live.is_some() || plan.route_mode == "direct" {
         // Only the ordinary mixed inlet bypasses sniff, DNS hijacking and
         // UDP rejection. Its direct dialer must not inherit proxy DoH.
         config["dns"]["independent_cache"] = json!(true);
@@ -821,7 +835,11 @@ pub fn compile(snapshot: &Snapshot, plan: &Plan) -> Result<Value> {
             .ok_or(LAYOUT)?
             .push(json!({"type":"local","tag":"normal-local"}));
         out.push(json!({"type":"direct","tag":"normal-direct","domain_resolver":{"server":"normal-local"}}));
-        rules.push(json!({"inbound":["normal"],"outbound":"normal-direct"}));
+        let mut direct = json!({"inbound":["normal"],"outbound":"normal-direct"});
+        if live.is_some() {
+            direct["rule_set"] = json!([live::DIRECT]);
+        }
+        rules.push(direct);
     }
     let direct_dns = array(&config["dns"]["servers"])?
         .iter()
@@ -829,7 +847,10 @@ pub fn compile(snapshot: &Snapshot, plan: &Plan) -> Result<Value> {
         .and_then(|s| s.get("tag"))
         .ok_or(LAYOUT)?
         .clone();
-    let (mut custom, dns_custom) = normal_rules(plan, &direct_dns, &config["dns"]["final"])?;
+    let (mut custom, dns_custom) = match live.as_deref_mut() {
+        Some(sets) => sets.priority(plan, &direct_dns, &config["dns"]["final"])?,
+        _ => normal_rules(plan, &direct_dns, &config["dns"]["final"])?,
+    };
     // Anchor user exceptions before changing imported groups. Editing or
     // disabling every ISP suffix must not move user DNS behind the old list.
     let dns_rules = config["dns"]["rules"].as_array_mut().ok_or(LAYOUT)?;
@@ -838,26 +859,34 @@ pub fn compile(snapshot: &Snapshot, plan: &Plan) -> Result<Value> {
         .position(|r| r.get("domain_suffix").is_some() && r["server"] != direct_dns)
         .unwrap_or(dns_rules.len());
     dns_rules.splice(pos..pos, dns_custom);
-    routes::apply(&mut config, plan)?;
+    routes::apply(&mut config, plan, live.as_deref_mut())?;
     let mut matches = Vec::new();
     let mut unique = HashSet::new();
-    for app in &plan.apps {
+    for app in plan.apps.iter().filter(|a| a.enabled) {
         let pat = pattern(&app.path)?;
         if !unique.insert(pat.to_lowercase()) {
             return Err("重复的应用规则".into());
         }
         let mut rule = action(&app.target)?;
         rule["process_path_regex"] = json!([pat]);
-        matches.push(pat);
-        custom.push(rule);
+        if live.is_none() {
+            matches.push(pat);
+            custom.push(rule);
+        }
+    }
+    if let Some(sets) = live.as_deref_mut() {
+        custom.extend(sets.apps(plan)?);
     }
     if plan.tun {
         // Bypass BEFORE sniff/hijack/UDP 443 policies. A non-selected program
         // should not inherit the VPN user's public proxy or DNS rules.
         matches.push(BROWSERS.to_owned());
-        rules.push(json!({"type":"logical","mode":"and","rules":[
-            {"inbound":["app-tun"]},{"process_path_regex":matches,"invert":true}
-        ],"outbound":"direct"}));
+        // Managed live sessions already guard both Windows inlets before sniffing.
+        if live.is_none() {
+            rules.push(json!({"type":"logical","mode":"and","rules":[
+                {"inbound":["app-tun"]},{"process_path_regex":matches,"invert":true}
+            ],"outbound":"direct"}));
+        }
         // Browsers continue into the imported domestic / overseas rules.
         custom.push(json!({"type":"logical","mode":"and","rules":[
             {"inbound":["app-tun"]},{"process_path_regex":[BROWSERS],"invert":true}
@@ -898,8 +927,12 @@ pub fn compile(snapshot: &Snapshot, plan: &Plan) -> Result<Value> {
             .unwrap_or(0);
         dns_rules.insert(pos, json!({"domain":servers,"server":direct_dns}));
     }
-    if plan.route_mode == "direct" {
-        dns_rules.insert(0, json!({"inbound":["normal"],"server":"normal-local"}));
+    if live.is_some() || plan.route_mode == "direct" {
+        let mut local = json!({"inbound":["normal"],"server":"normal-local"});
+        if live.is_some() {
+            local["rule_set"] = json!([live::DIRECT]);
+        }
+        dns_rules.insert(0, local);
     }
     config["outbounds"] = Value::Array(out);
     Ok(config)
@@ -938,6 +971,89 @@ mod tests {
         })).unwrap();
         refresh_catalog(&mut data).unwrap();
         data
+    }
+
+    #[test]
+    fn preloaded_transport_identity_and_tls_consent_follow_the_selection() {
+        let mut source = profile();
+        let mut plan = Plan {
+            node: "two".into(),
+            isp: "two".into(),
+            ..Default::default()
+        };
+        let config = |data: &Snapshot, plan: &Plan| json!({"outbounds":pool::Pool::new(data).unwrap().compile(plan).unwrap()});
+        let active = config(&source, &plan);
+        assert!(!pool::unsafe_tls(&active));
+        plan.node.clear();
+        assert!(pool::unsafe_tls(&config(&source, &plan)));
+        plan.node = "two".into();
+        plan.isp.clear();
+        assert!(pool::unsafe_tls(&config(&source, &plan)));
+        source.nodes.reverse();
+        assert_eq!(
+            pool::Pool::new(&source).unwrap().missing(&active),
+            json!({"node":[],"isp":[]})
+        );
+        source
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == "one")
+            .unwrap()
+            .outbound["server"] = json!("changed.invalid");
+        let missing = pool::Pool::new(&source).unwrap().missing(&active);
+        assert_eq!(missing, json!({"node":["","one"],"isp":["","one"]}));
+        plan.node = "missing".into();
+        assert!(pool::Pool::new(&source).unwrap().compile(&plan).is_err());
+    }
+
+    #[test]
+    fn live_switches_keep_the_same_route_and_dns_layout() {
+        let mut s = profile();
+        s.template["route"]["rule_set"] = json!([]);
+        let mut plan = Plan::default();
+        materialize(&s, &mut plan).unwrap();
+        plan.domains = vec![
+            domain("suffix", "keep.invalid", "normal"),
+            domain("full", "disable.invalid", "isp"),
+            domain("ip", "192.0.2.1/32", "direct"),
+        ];
+        plan.apps.push(
+            serde_json::from_value(json!({"path":"legacy-app.exe","target":"normal"})).unwrap(),
+        );
+        assert!(plan.apps[0].enabled);
+        let render = |plan: &Plan| {
+            let mut sets = live::Sets::default();
+            let mut cfg = compile_with(&s, plan, Some(&mut sets)).unwrap();
+            sets.install(&mut cfg, plan).unwrap();
+            let sets = cfg["route"]["rule_set"].take();
+            (cfg, sets)
+        };
+        let (layout, before) = render(&plan);
+        for name in ["keep.invalid", "disable.invalid", "old.invalid", "legacy"] {
+            assert!(before.to_string().contains(name));
+        }
+        plan.domains[1].enabled = false;
+        plan.apps[0].enabled = false;
+        plan.base_rules
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.kind == "suffix")
+            .unwrap()
+            .enabled = false;
+        let (updated, after) = render(&plan);
+        assert_eq!(layout, updated);
+        assert!(after.to_string().contains("keep.invalid"));
+        for name in ["disable.invalid", "old.invalid", "legacy", "dummy-private"] {
+            assert!(!after.to_string().contains(name));
+        }
+        for set in after.as_array().unwrap() {
+            if set["tag"].as_str().unwrap().starts_with("nd-live-dns-") {
+                assert!(!set.to_string().contains("ip_cidr"));
+            }
+        }
+        plan.domains.remove(1);
+        assert_eq!(render(&plan), (updated, after));
     }
 
     #[test]
@@ -1063,6 +1179,7 @@ mod tests {
         let plan = Plan {
             tun: true,
             apps: vec![AppRule {
+                enabled: true,
                 path: "Example.exe".into(),
                 target: "normal".into(),
             }],
@@ -1154,6 +1271,7 @@ mod tests {
             route_mode: "global".into(),
             tun: true,
             apps: vec![AppRule {
+                enabled: true,
                 path: "Editor.exe".into(),
                 target: "isp".into(),
             }],

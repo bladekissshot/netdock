@@ -26,7 +26,9 @@ use windows_sys::Win32::{
 };
 use zeroize::Zeroizing;
 
+mod control;
 mod host;
+pub(super) mod live;
 pub(super) use host::elevate;
 
 // Official sing-box 1.13.14 windows-amd64 release. Re-pin together with
@@ -84,7 +86,7 @@ pub fn verify(exe: &Path) -> Result<(), String> {
 }
 
 // Reject file output, remote rule providers and extra services in the worker.
-// Only pre-verified local SRS assets can be read as elevated rule sets.
+// SRS assets remain pinned. Mutable JSON is limited to session-local predicates.
 fn validate(exe: &Path, config: &Value, elevated: bool) -> Result<Vec<File>, String> {
     let root = config.as_object().ok_or(INVALID)?;
     if root.keys().any(|k| {
@@ -98,6 +100,13 @@ fn validate(exe: &Path, config: &Value, elevated: bool) -> Result<Vec<File>, Str
     }
     let mut locks = Vec::new();
     for rule in config["route"]["rule_set"].as_array().into_iter().flatten() {
+        if !elevated && rule["type"] == "inline" {
+            continue;
+        }
+        if rule["format"] == "source" {
+            live::validate(exe, rule)?;
+            continue;
+        }
         if rule["type"] != "local" || rule["format"] != "binary" {
             return Err(INVALID.into());
         }
@@ -185,6 +194,7 @@ fn validate_inputs(config: &Value, tun: bool, ports: [u16; 2]) -> Result<bool, S
 // Job handles are private to the worker. A hard worker crash cannot leave
 // sing-box running. Normal shutdown first delivers Ctrl+C to its isolated console.
 struct Core {
+    control: Option<control::Controller>,
     child: Child,
     _job: OwnedHandle,
     _files: [File; 2],
@@ -195,7 +205,9 @@ impl Core {
     fn spawn(exe: &Path, config: &Value, checking: bool, elevated: bool) -> Result<Self, String> {
         let files = lock_core(exe)?;
         let assets = validate(exe, config, elevated)?;
-        let bytes = Zeroizing::new(serde_json::to_vec(config).map_err(|_| INVALID)?);
+        let mut config = config.clone();
+        let control = control::Controller::prepare(&mut config)?;
+        let bytes = Zeroizing::new(serde_json::to_vec(&config).map_err(|_| INVALID)?);
         if bytes.len() > LIMIT {
             return Err(INVALID.into());
         }
@@ -240,6 +252,7 @@ impl Core {
             return Err(FAILED.into());
         }
         let mut core = Self {
+            control,
             child,
             _job: job,
             _files: files,
@@ -461,11 +474,22 @@ fn wait_for_release(
 }
 
 pub struct Running {
+    control: Option<control::Controller>,
     process: OwnedHandle,
     channel: Option<File>,
 }
 
 impl Running {
+    pub(super) fn select(&mut self, group: &str, next: &str) -> Result<(), String> {
+        if !self.alive() {
+            return Err(CORE_EXIT.into());
+        }
+        self.control
+            .as_ref()
+            .ok_or("当前内核未加载可切换线路")?
+            .select(group, next)
+    }
+
     pub fn alive(&mut self) -> bool {
         unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_TIMEOUT }
     }
@@ -613,6 +637,71 @@ mod tests {
         c["padding"] = Value::String("x".repeat(256 * 1024));
         let result = start(Path::new("not-sing-box.exe"), &c, false, [12345, 12346]);
         assert_eq!(result.err().as_deref(), Some(CHANGED));
+    }
+
+    #[test]
+    #[ignore = "pinned local core with mock loopback selectors only"]
+    fn local_switch_selectors() -> Result<(), String> {
+        use std::net::{TcpListener, TcpStream};
+        let dir = PathBuf::from(std::env::var_os("NETDOCK_CHECK_DIR").unwrap());
+        let bind = || TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let (a, b, x, y) = (bind(), bind(), bind(), bind());
+        let port = |l: &TcpListener| l.local_addr().unwrap().port();
+        let ports = [port(&a), port(&b)];
+        let group = |tag: &str| json!({"tag":tag,"type":"selector","default":"x","outbounds":["x","y"],"interrupt_exist_connections":false});
+        let config = json!({"inbounds":[
+            {"type":"mixed","tag":"normal","listen":"127.0.0.1","listen_port":ports[0]},
+            {"type":"mixed","tag":"fixed","listen":"127.0.0.1","listen_port":ports[1]}],
+            "outbounds":[group("proxy"),group("isp"),{"type":"selector","tag":"nd-provider","outbounds":["proxy","isp"],"default":"proxy"},
+                {"type":"http","tag":"x","server":"127.0.0.1","server_port":port(&x)},
+                {"type":"http","tag":"y","server":"127.0.0.1","server_port":port(&y)}],
+            "route":{"rules":[{"inbound":["fixed"],"outbound":"isp"}],"final":"proxy"}});
+        drop((a, b));
+        let mut run = start(&super::super::storage::exe(&dir), &config, false, ports)?;
+        for item in [&x, &y] {
+            item.set_nonblocking(true).unwrap();
+        }
+        let probe = |port: u16, expected: &TcpListener| {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .write_all(
+                    b"CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n",
+                )
+                .unwrap();
+            let until = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok((peer, _)) = expected.accept() {
+                    return (stream, peer);
+                }
+                assert!(Instant::now() < until, "wrong selector");
+                thread::sleep(TICK);
+            }
+        };
+        let (mut client, mut upstream) = probe(ports[0], &x);
+        upstream.set_nonblocking(false).unwrap();
+        upstream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        run.select("proxy", "y")?;
+        probe(ports[0], &y);
+        probe(ports[1], &x);
+        run.select("nd-provider", "isp")?;
+        run.select("nd-provider", "proxy")?;
+        run.select("isp", "y")?;
+        probe(ports[1], &y);
+        assert!(run.select("proxy", "missing").is_err());
+        probe(ports[0], &y);
+        run.select("proxy", "x")?;
+        probe(ports[0], &x);
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        upstream.write_all(b"still-alive").unwrap();
+        let mut buf = Vec::new();
+        while !buf.ends_with(b"still-alive") {
+            let mut byte = [0u8];
+            client.read_exact(&mut byte).unwrap();
+            buf.push(byte[0]);
+        }
+        run.stop()
     }
 
     #[test]

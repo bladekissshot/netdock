@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const INVALID: &str = "无法安装 OpenConnect 分流规则";
 const DNS: &str = "oc-local";
 
-fn candidates(plan: &Plan, suffixes: &[String], company: &str) -> Value {
+pub(super) fn candidates(plan: &Plan, suffixes: &[String], company: &str) -> Value {
     let mut exact = BTreeSet::new();
     let mut suffixes: BTreeSet<_> = suffixes.iter().cloned().collect();
     for raw in plan
@@ -41,7 +41,14 @@ pub(super) fn install(
     let mut priority = Vec::new();
     let mut routes = Vec::new();
     if !vpn.office.is_empty() {
-        let mut lookup = candidates(plan, suffixes, company);
+        let mut lookup = if cfg["route"]["rule_set"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|s| s["tag"] == import::live::OFFICE))
+        {
+            json!({"rule_set":[import::live::OFFICE]})
+        } else {
+            candidates(plan, suffixes, company)
+        };
         lookup["server"] = json!(DNS);
         cfg["dns"]["servers"]
             .as_array_mut()

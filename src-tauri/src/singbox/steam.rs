@@ -72,6 +72,9 @@ pub(super) fn install(cfg: &mut Value, plan: &Plan) -> Result<(), String> {
         .ok_or(INVALID)?
         .insert(0, json!({"domain_suffix": DOWNLOAD, "server":local}));
     cfg["route"]["find_process"] = json!(true);
+    let live = cfg["route"]["rule_set"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|s| s["tag"] == super::import::live::DIRECT));
     let rules = cfg["route"]["rules"].as_array_mut().ok_or(INVALID)?;
     // Keep gateway DNS, private VPN exclusions and UDP re-entry protection
     // ahead of all shortcuts. Steam must finish before the TUN allowlist.
@@ -94,7 +97,9 @@ pub(super) fn install(cfg: &mut Value, plan: &Plan) -> Result<(), String> {
         json!({"process_path_regex":[CLIENT],"ip_is_private":true,"outbound":"direct"}),
     ];
     // Direct mode only applies to the explicit ordinary listener.
-    if plan.route_mode == "direct" {
+    if live {
+        policy.push(json!({"inbound":["normal"],"process_path_regex":[CLIENT],"rule_set":[super::import::live::DIRECT],"outbound":"direct"}));
+    } else if plan.route_mode == "direct" {
         policy
             .push(json!({"inbound":["normal"],"process_path_regex":[CLIENT],"outbound":"direct"}));
     }

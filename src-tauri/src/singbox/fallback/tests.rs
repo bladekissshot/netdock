@@ -4,7 +4,7 @@ use simple_dns::{Name, Packet, PacketFlag, Question, CLASS, RCODE, TYPE};
 use std::{path::PathBuf, time::Duration};
 
 #[test]
-fn migration_and_native_bypass() {
+fn migration_and_tun_filter_availability() {
     let mut old = json!(Plan::default());
     old.as_object_mut().unwrap().remove("ipv6Mode");
     let mut plan: Plan = serde_json::from_value(old).unwrap();
@@ -13,9 +13,34 @@ fn migration_and_native_bypass() {
     plan.tun = true;
     assert!(enabled(&plan));
     plan.ipv6_mode = Ipv6Mode::Native;
-    assert!(!enabled(&plan));
+    assert!(enabled(&plan));
     plan.ipv6_mode = Ipv6Mode::Ipv4;
     assert!(enabled(&plan));
+}
+
+#[test]
+fn ipv6_mode_switch_preserves_the_resolver_and_skips_native_probes() {
+    let plan = Plan {
+        tun: true,
+        ipv6_mode: Ipv6Mode::Native,
+        ..Default::default()
+    };
+    let mut cfg = json!({"inbounds":[],"route":{"rules":[],"rule_set":[{"tag":"nd-live-aaaa"}]},
+        "dns":{"servers":[],"rules":[{"inbound":["app-tun"],"server":"original"}]}});
+    let mut session = Session::prepare(&mut cfg, &plan).unwrap().unwrap();
+    assert_eq!(cfg["dns"]["rules"][1]["rule_set"], json!(["nd-live-aaaa"]));
+    session.start();
+    assert!(session.view().is_null());
+    session.change(Ipv6Mode::Ipv4);
+    for _ in 0..100 {
+        if session.view()["status"] == "forced" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(session.view()["fallback"], true);
+    session.change(Ipv6Mode::Native);
+    assert!(session.view().is_null());
 }
 
 #[test]
@@ -94,6 +119,10 @@ fn local_auto_fallback() -> Result<(), String> {
         .as_array_mut()
         .unwrap()
         .retain(|r| r["inbound"] == json!(["app-tun"]) || r["inbound"] == json!(["nd-dns-return"]));
+    // This fixture drops the routing table, including its live mode gate.
+    for rule in cfg["dns"]["rules"].as_array_mut().unwrap() {
+        rule.as_object_mut().unwrap().remove("rule_set");
+    }
     cfg["dns"]["final"] = cfg["dns"]["rules"][0]["server"].clone();
     cfg["route"]["default_domain_resolver"] = json!({"server":cfg["dns"]["final"]});
     eprintln!("isolated rules: {}", cfg["dns"]["rules"]);

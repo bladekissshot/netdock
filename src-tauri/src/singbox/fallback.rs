@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
     thread,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 mod dns;
 mod health;
@@ -22,14 +22,19 @@ const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 pub(super) struct Session {
     state: Arc<Mutex<health::Health>>,
     ready: Option<oneshot::Sender<()>>,
+    mode: watch::Sender<Ipv6Mode>,
     _stop: oneshot::Sender<()>,
 }
 
 fn enabled(plan: &Plan) -> bool {
-    plan.tun && plan.ipv6_mode != Ipv6Mode::Native
+    plan.tun
 }
 
 fn install(cfg: &mut Value, port: u16, upstream: u16) -> Result<(), String> {
+    let gate = super::import::live::AAAA;
+    let live = cfg["route"]["rule_set"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|s| s["tag"] == gate));
     let dns = &mut cfg["dns"];
     let rules = dns["rules"].as_array_mut().ok_or(FAILED)?;
     let at = rules
@@ -46,6 +51,9 @@ fn install(cfg: &mut Value, port: u16, upstream: u16) -> Result<(), String> {
             "server":"nd-aaaa", "disable_cache":true
         }),
     );
+    if live {
+        rules[at]["rule_set"] = json!([gate]);
+    }
     rules.insert(0, json!({"inbound":["nd-dns-return"],"server":direct}));
     dns["servers"]
         .as_array_mut()
@@ -104,6 +112,7 @@ impl Session {
         let state = Arc::new(Mutex::new(health::Health::new(forced)));
         let shared = state.clone();
         let (ready, started) = oneshot::channel();
+        let (mode, mut changes) = watch::channel(plan.ipv6_mode);
         let (stop, stopped) = oneshot::channel::<()>();
         thread::Builder::new()
             .name("nd-ipv6".into())
@@ -116,13 +125,31 @@ impl Session {
                         shared.clone(),
                         excluded.clone(),
                     ));
-                    if !forced {
-                        tokio::spawn(async move {
-                            if started.await.is_ok() {
-                                health::monitor(shared, upstream, excluded).await;
+                    tokio::spawn(async move {
+                        if started.await.is_err() {
+                            return;
+                        }
+                        loop {
+                            let mode = *changes.borrow_and_update();
+                            *shared.lock().unwrap_or_else(|e| e.into_inner()) =
+                                health::Health::new(mode == Ipv6Mode::Ipv4);
+                            if mode == Ipv6Mode::Auto {
+                                let task = tokio::spawn(health::monitor(
+                                    shared.clone(),
+                                    upstream,
+                                    excluded.clone(),
+                                ));
+                                let closed = changes.changed().await.is_err();
+                                task.abort();
+                                let _ = task.await;
+                                if closed {
+                                    break;
+                                }
+                            } else if changes.changed().await.is_err() {
+                                break;
                             }
-                        });
-                    }
+                        }
+                    });
                     // Dropping Active closes the sender and cancels all pending
                     // probes and lookups when this private runtime goes away.
                     let _ = stopped.await;
@@ -132,6 +159,7 @@ impl Session {
         Ok(Some(Self {
             state,
             ready: Some(ready),
+            mode,
             _stop: stop,
         }))
     }
@@ -142,7 +170,16 @@ impl Session {
         }
     }
 
+    pub(super) fn change(&self, mode: Ipv6Mode) {
+        if *self.mode.borrow() != mode {
+            self.mode.send_replace(mode);
+        }
+    }
+
     pub(super) fn view(&self) -> Value {
+        if *self.mode.borrow() == Ipv6Mode::Native {
+            return Value::Null;
+        }
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         json!(&*state)
     }

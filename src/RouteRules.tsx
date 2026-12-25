@@ -67,7 +67,7 @@ export function RuleDialog({ initial, accept, close, imported, ispSite }: {
         <textarea autoFocus spellCheck={false} value={text} rows={initial ? 2 : 5}
           placeholder={examples[kind]} onChange={e => setText(e.target.value)}/>
       </label>
-      <p>{kind === 'ip' ? '按已知的目标 IP 匹配，不主动解析域名。' : kind === 'regex' ? '正则表达式匹配域名。保存方案时由内核校验。'
+      <p>{kind === 'ip' ? '按已知的目标 IP 匹配，不主动解析域名。' : kind === 'regex' ? '正则表达式匹配域名。确认后由内核校验。'
         : '可粘贴完整网址。只匹配主机名，不保存路径、参数或片段。'}</p>
       {error && <p role="alert">{error}</p>}
       <div className="sb-row"><button className="secondary" type="button" onClick={close}>取消</button>
@@ -92,7 +92,7 @@ function ordered(plan: Plan, base: BaseRule[]): Row[] {
     list.push({ ...r, index, source:'base', value:r.kind==='fixed' ? '127.0.0.1:' + plan.ispPort : r.value })
     if (r.kind !== 'fixed') return
     plan.domains.forEach((d,i) => list.push({ ...d, value:d.suffix, index:i, slot:-1, source:'extra' }))
-    plan.apps.forEach((a,i) => list.push({ ...a, value:a.path, index:i, slot:-1, enabled:true, kind:'app', source:'app' }))
+    plan.apps.forEach((a,i) => list.push({ ...a, value:a.path, index:i, slot:-1, kind:'app', source:'app' }))
   })
   return list
 }
@@ -116,6 +116,10 @@ function find(row: Row, query: string) {
   const value=row.value.toLowerCase()
   if (value.includes(query) || typeNames[row.kind]?.toLowerCase().includes(query)) return true
   if (row.kind==='suffix') return query.endsWith('.'+value)
+  if (row.kind==='regex') {
+    const literal=value.replaceAll('\\.', '.')
+    return literal.includes(query) || query.split('.').some((_,i,parts)=>i<parts.length-1 && literal.includes(parts.slice(i).join('.')))
+  }
   return row.kind==='keyword' && query.includes(value)
 }
 function Highlight({value,query}:{value:string;query:string}) {
@@ -124,8 +128,13 @@ function Highlight({value,query}:{value:string;query:string}) {
   return <>{value.slice(0,start)}<mark>{value.slice(start,start+query.length)}</mark>{value.slice(start+query.length)}</>
 }
 
-export function RouteRules({ plan,catalog,update,openApps,ispSites }: {
-  plan:Plan; catalog:Catalog; update:Update; openApps:()=>void; ispSites:string[]
+export function RuleSwitch({ enabled, label, toggle }: { enabled:boolean; label:string; toggle:()=>void }) {
+  return <button type="button" className="rr-switch" role="switch" aria-checked={enabled} aria-label={label}
+    title={enabled?'已启用，点击停用':'已停用，点击启用'} onClick={toggle}><span className="switch"/></button>
+}
+
+export function RouteRules({ plan,catalog,update,openApps,ispSites,status,error }: {
+  plan:Plan; catalog:Catalog; update:Update; openApps:()=>void; ispSites:string[]; status:string; error:string
 }) {
   const [edit,setEdit]=useState<Row|'new'>()
   const [search,setSearch]=useState('')
@@ -169,8 +178,8 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites }: {
       update({domains:plan.domains.map((d,i)=>row.index===i ? {
         ...d, suffix:patch.value??d.suffix, target:patch.target??d.target, enabled:patch.enabled??d.enabled
       }:d)})
-    }else if(row.source==='app' && patch.target){
-      update({apps:plan.apps.map((a,i)=>row.index===i ? {...a,target:patch.target!}:a)})
+    }else if(row.source==='app'){
+      update({apps:plan.apps.map((a,i)=>row.index===i ? {...a,target:patch.target??a.target,enabled:patch.enabled??a.enabled}:a)})
     }else if(row.source==='base'){
       update({baseRules:base.map((b,i)=>i===row.index?{...b,...patch}:b)})
     }
@@ -197,6 +206,12 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites }: {
     setEdit(undefined)
   }
   function details(r:Row){
+    if (r.kind==='regex' && r.value.startsWith('(^|\\.)(') && r.value.endsWith(')$')) {
+      const names=r.value.slice(7,-2).split('|')
+      if (names.length>2 && names.every(s=>/^[\w.\\\[\]-]+$/.test(s))) {
+        return names.map(s=>s.replaceAll('\\.', '.')).join(' · ')
+      }
+    }
     if (r.kind==='fixed')return '固定 ISP 入口'
     if (r.kind==='private')return '私有 IP'
     if (r.source==='app')return r.value.split(/[\\/]/).pop() || r.value
@@ -242,6 +257,7 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites }: {
       {(search||kind||exit)&&<button className="link" onClick={clear}>重置筛选</button>}
     </div>
     {archive&&<div className="rr-note">原方案按条件展开，同一编号属于同一条规则。<button className="link" onClick={()=>{setScheme(-1);clear()}}>返回当前方案</button></div>}
+    {!archive && <div className="rr-status" role={error?'alert':'status'}>{error || status}</div>}
     <div className="rr-scroll" ref={scroll}>
       <table aria-label="分流条件">
         <thead><tr><th>顺序</th><th>匹配内容</th><th>匹配方式</th><th>出站</th><th>{archive?'原编号':'操作'}</th></tr></thead>
@@ -257,8 +273,8 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites }: {
           return <tr key={r.source+r.index} className={r.enabled?'':'rr-muted'}>
             <td>{n}</td>
             <td><div className="rr-value">
-              {r.source==='extra'&&<span className="rr-extra" title="常规入口自定义优先规则">优先</span>}
-              <span title={r.value}><Highlight value={details(r)} query={query}/></span>
+              {r.source==='extra'&&<span className="rr-extra" title="规则分流时优先于应用和后续基础规则">优先</span>}
+              <span className={r.kind==='regex' && !query?'rr-expression':undefined} title={r.value}><Highlight value={details(r)} query={query}/></span>
             </div>
             {r.kind==='app'&&<small className="rr-path" title={r.value}>{r.value}</small>}
             {account && target!=='isp' ? <small className="rr-shadow">网站优先走固定 ISP</small> :
@@ -274,7 +290,6 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites }: {
               </select>}
             </td>
             <td>{archive?<small>#{r.slot+1}{!r.enabled?' 已停用':''}</small>:disabled?<span className="rr-locked" title={pinned?'由 Codex 专用策略管理':'保留固定入口与私网直连'}><LockKeyhole size={12}/>固定</span>:
-              isApp?<button className="link" onClick={()=>{setExpanded(false);openApps()}}>编辑进程</button>:
               deleting?<div className="rr-actions">
                 <button className="link rr-delete" onClick={()=>{
                   if(r.source==='extra')update({domains:plan.domains.filter((_,i)=>i!==r.index)})
@@ -283,13 +298,15 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites }: {
                 }}>确认删除</button>
                 <button className="icon" aria-label="取消删除" onClick={()=>setRemove(undefined)}><X size={14}/></button>
               </div>:<div className="rr-actions">
-                <input type="checkbox" aria-label={'启用第 '+n+' 项'} title={r.enabled?'已启用，点击停用':'点击启用'} checked={r.enabled} onChange={()=>change(r,{enabled:!r.enabled})}/>
+                <RuleSwitch enabled={r.enabled} label={'启用第 '+n+' 项 '+details(r)} toggle={()=>change(r,{enabled:!r.enabled})}/>
+                {isApp?<button className="link" onClick={()=>{setExpanded(false);openApps()}}>编辑进程</button>:<>
                 {isDomain(r)&&<button className="icon" title="编辑条件" aria-label={'编辑第 '+n+' 项'} onClick={()=>setEdit(r)}><Pencil size={14}/></button>}
                 {r.source==='extra' && plan.domains.length>1 && <>
                   <button className="icon" title="上移优先规则" disabled={r.index===0} onClick={()=>move(r,-1)}><ArrowUp size={13}/></button>
                   <button className="icon" title="下移优先规则" disabled={r.index===plan.domains.length-1} onClick={()=>move(r,1)}><ArrowDown size={13}/></button>
                 </>}
                 <button className="icon rr-delete" title="删除条件" aria-label={'删除第 '+n+' 项'} onClick={()=>setRemove(r)}><Trash2 size={14}/></button>
+                </>}
               </div>}
             </td>
           </tr>
@@ -314,7 +331,6 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites }: {
       </div>
       {expanded&&<button className="secondary" onClick={()=>setExpanded(false)}><Check size={14}/>返回方案</button>}
     </div>
-    {expanded && <small>修改会保留在草稿中，返回后点击「保存」或「应用并重启」。</small>}
     {edit!==undefined && <RuleDialog initial={edit==='new'?undefined:asDomain(edit)} imported={edit!=='new' && edit.source==='base'}
       accept={accept} close={()=>setEdit(undefined)}/>}
   </div>

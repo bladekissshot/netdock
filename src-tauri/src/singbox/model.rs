@@ -65,6 +65,8 @@ impl Default for Plan {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AppRule {
+    #[serde(default = "enabled")]
+    pub enabled: bool,
     pub path: String,
     pub target: String,
 }

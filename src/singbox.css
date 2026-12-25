@@ -97,8 +97,10 @@
 .sb-insecure, .sb-editor { margin-top: 16px; padding-top: 15px; border-top: 1px solid var(--line) }
 .sb-insecure { padding-bottom: 9px }
 .sb-editor .sb-row { margin-bottom: 11px }
-.sb-edit-line { display: grid; grid-template-columns: minmax(0, 1fr) 95px auto auto; align-items: center; gap: 6px; margin-bottom: 8px }
-.sb-path:not(:focus) { direction: rtl; text-align: left; text-overflow: ellipsis }
+.sb-edit-line { display: grid; grid-template-columns: auto minmax(0, 1fr) 95px auto auto; align-items: center; gap: 6px; margin-bottom: 8px }
+.sb-path { padding:7px 10px; min-width:0; border:1px solid #dae3ef }
+.sb-path:hover { border-color:var(--blue) }
+.sb-path span { flex:1; direction:rtl; text-align:left; text-overflow:ellipsis; white-space:nowrap; overflow:hidden }
 .sb-editor .icon:last-child:hover { color: #ac2338; background: #fff2f2 }
 .sb-dialog { color: inherit; max-width: min(430px, 95vw); padding: 22px 24px; border: none; border-radius: 14px; box-shadow: 0 24px 65px #14274738 }
 .sb-dialog::backdrop { background: #10274758 }

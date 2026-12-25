@@ -312,6 +312,7 @@ mod lab {
         plan.tun = tun;
         plan.route_mode = "rule".into();
         plan.apps = vec![AppRule {
+            enabled: true,
             path: MOCK.into(),
             target: "isp".into(),
         }];
