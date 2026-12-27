@@ -23,6 +23,27 @@
 .product [role=alert] { color: #ac4f0c }
 .product p[role=alert] { margin-top: 15px }
 .app-buttons { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 16px; align-items: center }
+.transfer-link { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px }
+.transfer p { font-size: 13px; line-height: 1.8 }
+.transfer-mode { display: flex; gap: 3px; padding: 4px; border-radius: 10px; background: #f2f5fa }
+.transfer-mode button { padding: 6px 16px; color: var(--muted); font-size: 13px }
+.transfer-mode [aria-pressed=true] { background: white; color: #2458de; box-shadow: 0 1px 4px #1332651c }
+.transfer fieldset { min-width: 0; margin: 20px 0 0; border: 0; padding: 0 }
+.transfer legend { font-weight: 600; margin-bottom: 12px; padding: 0 }
+.transfer-item, .transfer-slim, .transfer-note { display: flex; align-items: flex-start; gap: 10px }
+.transfer-item { padding: 13px 14px; border-radius: 10px; border: 1px solid var(--line); cursor: pointer }
+.transfer-item:has(:checked) { border-color: #ceddfb; background: #f7faff }
+.transfer-item small { margin-top: 3px }
+.transfer-item + .transfer-item { margin-top: 10px }
+.transfer input[type=checkbox] { margin: 3px 0 0; accent-color: var(--blue) }
+.transfer-slim { font-size: 12px; margin: 10px 0 16px 37px; color: #4e607e; cursor: pointer }
+.transfer .transfer-note { margin: 14px 0; font-size: 12px; gap: 6px; align-items: center }
+.transfer-note svg { color: #068d7b }
+.transfer-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px,1fr)); gap: 12px; margin: 18px 0 9px }
+.transfer-fields label { display: grid; gap: 8px; font-size: 13px; font-weight: 550; min-width: 0 }
+.transfer-fields input { border: 1px solid #dbe3ee; border-radius: 8px; font: inherit; font-weight: 400; padding: 10px; min-width: 0 }
+.transfer-fields input:focus { outline: 2px solid #86aaff }
+.transfer [role=status] { white-space: pre-line; overflow-wrap: anywhere; border-radius: 9px; background: #edf9f6; color: #126e61; padding: 12px 16px; margin-top: 16px; user-select: text }
 @media (max-width: 750px) {
   .app-center { grid-template-columns: 1fr }
   .catalog { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 2px }

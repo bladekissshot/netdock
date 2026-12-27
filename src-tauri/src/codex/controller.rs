@@ -45,6 +45,13 @@ pub struct Controller {
     state: Mutex<Progress>,
 }
 impl Controller {
+    pub(crate) fn migrate<T>(&self, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        if self.busy.swap(true, SeqCst) {
+            return Err("请等待 Codex 切换完成".into());
+        }
+        let _guard = End(self);
+        run()
+    }
     fn edit(&self, f: impl FnOnce(&mut Progress)) {
         let mut progress = self.state.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut progress)
@@ -363,6 +370,13 @@ fn switch(app: &AppHandle, c: &Controller, action: &str) -> Result<(), String> {
     Ok(())
 }
 
+struct End<'a>(&'a Controller);
+impl Drop for End<'_> {
+    fn drop(&mut self) {
+        self.0.busy.store(false, SeqCst)
+    }
+}
+
 pub fn handle(app: &AppHandle, action: &str) -> Result<Value, String> {
     let c = app.state::<Controller>();
     if action == "view" {
@@ -384,12 +398,6 @@ pub fn handle(app: &AppHandle, action: &str) -> Result<Value, String> {
     }
     if c.busy.swap(true, SeqCst) {
         return Ok(view(app, &c));
-    }
-    struct End<'a>(&'a Controller);
-    impl Drop for End<'_> {
-        fn drop(&mut self) {
-            self.0.busy.store(false, SeqCst)
-        }
     }
     let end = End(&c);
     c.cancel.store(false, SeqCst);

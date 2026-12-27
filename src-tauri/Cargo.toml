@@ -17,13 +17,19 @@ uuid = { version = "1", features = ["v4"] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+rfd = { version = "0.15", default-features = false }
+ring = "0.17.14"
+flate2 = "1"
+tempfile = "3"
 toml_edit = "0.25"
-native-tls = "0.2"
 rusqlite = { version = "0.37", features = ["bundled"] }
+regex = "1"
+
+[target.'cfg(windows)'.dependencies]
+native-tls = "0.2"
 winreg = "0.55"
 percent-encoding = "2"
-regex = "1"
 tokio = { version = "1", features = ["rt", "net", "process", "time", "sync"] }
 simple-dns = "0.13.1"
 ipnet = "2.12"
@@ -35,3 +41,9 @@ sysinfo = { version = "0.37", default-features = false, features = ["network"] }
 [[example]]
 name = "netdock-mock"
 path = "src/singbox/mock_main.rs"
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.ring]
+opt-level = 3

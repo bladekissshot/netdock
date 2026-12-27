@@ -33,8 +33,8 @@ pub(super) use host::elevate;
 
 // Official sing-box 1.13.14 windows-amd64 release. Re-pin together with
 // the compiler and fixtures. 1.14+ uses a different DNS dialect.
-const EXE: &str = "db0d779948214cf761011d154c3a5da36df20394fa01a9fc798f1dc39fe9d183";
-const DLL: &str = "c7434cfa93c3041321dd19111c4de6c52b8a9531a65661ba45425d3c51ec69e2";
+pub(super) const EXE: &str = "db0d779948214cf761011d154c3a5da36df20394fa01a9fc798f1dc39fe9d183";
+pub(super) const DLL: &str = "c7434cfa93c3041321dd19111c4de6c52b8a9531a65661ba45425d3c51ec69e2";
 const CHANGED: &str =
     "sing-box 文件不匹配，请使用官方 1.13.14 Windows amd64 内核及配套 libcronet.dll";
 const INVALID: &str = "配置不符合 NetDock 运行范围，请重新导入";

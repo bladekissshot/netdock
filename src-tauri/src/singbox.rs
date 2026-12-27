@@ -4,11 +4,16 @@ pub use model::*;
 use {serde_json::Value, tauri::AppHandle};
 
 #[cfg(windows)]
+mod fallback;
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 mod import;
 #[cfg(windows)]
 mod ipv6;
-#[cfg(windows)]
-mod fallback;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) mod migration;
+#[cfg(any(windows, target_os = "macos"))]
+mod web;
 #[cfg(windows)]
 pub(crate) use ipv6::worker as ipv6_worker;
 #[cfg(windows)]

@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { SingBox } from './SingBoxPanel'
 import { CodexPanel } from './CodexPanel'
-import { Check, ChevronRight, Link2, ShieldCheck } from 'lucide-react'
+import { Check, ChevronRight, FileLock2, Link2, ShieldCheck } from 'lucide-react'
+import { MigrationPanel } from './MigrationPanel'
 import { isManaged, linked, managed, products, type AppId } from './model'
 import { Mark } from './Mark'
 import { OpenConnect } from './OpenConnect'
@@ -39,8 +40,8 @@ function PublishedVersion({ repo }: { repo: string }) {
 }
 
 export function ApplicationCenter({ record, session, logs, phase, reachability, openSingBox }: { phase: Phase; reachability: Reachability; record: (message: string) => void; session: string | null; logs: () => void; openSingBox?: boolean }) {
-  const [selected, select] = useState<AppId>(openSingBox ? 'singbox' : 'vpn')
-  const repo = repositories[selected]
+  const [selected, select] = useState<AppId | 'migration'>(openSingBox ? 'singbox' : 'vpn')
+  const repo = selected === 'migration' ? undefined : repositories[selected]
   function card(id: AppId) {
     return <button className="row" key={id} aria-pressed={id === selected} onClick={() => select(id)}>
       <Mark id={id}/><div className="grow"><b>{products[id].name}</b><small>{products[id].purpose}</small></div>
@@ -51,11 +52,18 @@ export function ApplicationCenter({ record, session, logs, phase, reachability, 
     <section className="panel catalog">
       <h3><ShieldCheck/>托管 · {managed.length}</h3>{managed.map(card)}
       <h3><Link2/>关联 · {linked.length}</h3>{linked.map(card)}
+      <div className="transfer-link">
+        <button className="row" aria-pressed={selected === 'migration'} onClick={() => select('migration')}>
+          <span className="mark proxy"><FileLock2 size={18}/></span>
+          <div className="grow"><b>配置迁移</b><small>加密导出与导入</small></div>
+          {selected === 'migration' ? <Check size={16} className="blue"/> : <ChevronRight className="end"/>}
+        </button>
+      </div>
     </section>
     <section className="panel product" key={selected}>
-      {selected !== 'singbox' && <div className="panel-head"><Mark id={selected}/><h2 className="grow">{products[selected].name}</h2>
+      {selected !== 'migration' && selected !== 'singbox' && <div className="panel-head"><Mark id={selected}/><h2 className="grow">{products[selected].name}</h2>
         <span className="mode">{isManaged(selected) ? '托管' : '关联 · 仅 API'}</span></div>}
-      {selected === 'vpn' ? <OpenConnect record={record} session={session} logs={logs} phase={phase} reachability={reachability}/> : selected === 'singbox' ? <SingBox record={record}/> :
+      {selected === 'migration' ? <MigrationPanel/> : selected === 'vpn' ? <OpenConnect record={record} session={session} logs={logs} phase={phase} reachability={reachability}/> : selected === 'singbox' ? <SingBox record={record}/> :
         selected === 'codex' ? <CodexPanel record={record} openProxy={() => select('singbox')}/> :
         <div className="section-block"><h3>由原应用管理</h3><p>仅通过公开 API 关联。当前没有客户端控制接口，请在原应用中操作。</p></div>}
       {repo && <PublishedVersion repo={repo}/>}

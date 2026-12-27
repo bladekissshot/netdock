@@ -41,6 +41,22 @@ impl Activation {
 #[derive(Default)]
 pub struct Controller(Mutex<State>);
 impl Controller {
+    pub(crate) fn migrate<T>(
+        &self,
+        replace: bool,
+        run: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut state = self.0.try_lock().map_err(|_| BUSY)?;
+        if replace && (state.active.is_some() || state.starting) {
+            return Err(OFF.into());
+        }
+        let result = run()?;
+        if replace {
+            *state = State::default();
+        }
+        Ok(result)
+    }
+
     pub(crate) fn isp_bypassed(&self, app: &AppHandle) -> Result<bool, String> {
         let mut state = self.0.try_lock().map_err(|_| BUSY)?;
         state.init(&root(app)?);
@@ -239,56 +255,8 @@ const CODEX_EXE: &str = r"(?i)(^|\\)(codex|chatgpt|codex-app-server)\.exe$";
 // persist these as general application rules when changing providers.
 const SKYDIVE_SUBSCRIPTION: &str = r"(?i)(^skydive\.exe$|[\\/]resources[\\/]skydive[\\/]skydive\.exe$|(^|[\\/])openai-skydive-taskbar\.exe$)";
 const CODEX_PACKAGE: &str = r"(?i)\\WindowsApps\\OpenAI\.Codex(_[^\\]+__2p2nqsd0c76g0|PrimaryRuntime\.v[^\\]+__3k8sg7r9htsxt)\\.+\.exe$";
-const ISP_WEB_DOMAINS: &[&str] = &[
-    "openai.com",
-    "chatgpt.com",
-    "oaistatic.com",
-    "oaiusercontent.com",
-    "chatgptusercontent.com",
-    "openaiapi-site.azureedge.net",
-    "gemini.google.com",
-    "gemini.google",
-    "gemini.gstatic.com",
-    "bard.google.com",
-    "geminiweb-pa.clients.google.com",
-    "geminiweb-pa.clients6.google.com",
-    "geminiweb-pa.googleapis.com",
-    "generativelanguage.googleapis.com",
-    "accounts.google.com",
-    "oauth2.googleapis.com",
-    "aistudio.google.com",
-    "manhuagui.com",
-];
-
-// Browser domains remain pinned even when desktop integration is off.
+use super::web::ISP_WEB_DOMAINS;
 fn web_rules(cfg: &mut Value) -> Result<Vec<Value>, String> {
-    let dns_tag = "codex-isp-dns";
-    // Windows can submit browser DNS on behalf of any process. Keep the
-    // shared web-domain resolver on ISP regardless of the desktop provider.
-    let mut resolver = cfg["dns"]["servers"]
-        .as_array()
-        .ok_or(NO_SOURCE)?
-        .iter()
-        .find(|s| s["type"] == "https" && s["detour"] == "proxy")
-        .or_else(|| {
-            cfg["dns"]["servers"]
-                .as_array()?
-                .iter()
-                .find(|s| s["type"] == "https")
-        })
-        .cloned()
-        .ok_or("未找到可用于 Codex 分流的远程 HTTPS DNS，请检查线路配置")?;
-    resolver["tag"] = json!(dns_tag);
-    resolver["detour"] = json!("isp");
-    cfg["dns"]["servers"]
-        .as_array_mut()
-        .ok_or(NO_SOURCE)?
-        .push(resolver);
-    cfg["dns"]["independent_cache"] = json!(true);
-    cfg["dns"]["rules"]
-        .as_array_mut()
-        .ok_or(NO_SOURCE)?
-        .insert(0, json!({"domain_suffix":ISP_WEB_DOMAINS,"server":dns_tag}));
     let mut priority = vec![
         json!({"inbound":["app-tun"],"ip_cidr":["172.30.254.2/32","fdfe:dcba:9876::2/128"],"port":53,"action":"hijack-dns"}),
     ];
@@ -298,11 +266,7 @@ fn web_rules(cfg: &mut Value) -> Result<Vec<Value>, String> {
         {"inbound":["app-tun"],"port":[80,443]},
         {"ip_is_private":true,"invert":true}
     ],"action":"sniff","sniffer":["http","tls","quic"],"timeout":"500ms"}));
-    priority.push(
-        json!({"domain_suffix":ISP_WEB_DOMAINS,"network":"udp","port":443,"action":"reject"}),
-    );
-    // The packaged desktop was handled above.
-    priority.push(json!({"domain_suffix":ISP_WEB_DOMAINS,"outbound":"isp"}));
+    priority.extend(super::web::pinned(cfg)?);
     Ok(priority)
 }
 

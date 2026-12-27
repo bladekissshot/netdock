@@ -67,6 +67,14 @@ mod platform {
     }
 
     pub(crate) fn check_local_file(path: &Path) -> Result<(), &'static str> {
+        check_path(path, false)
+    }
+
+    pub(crate) fn check_local_dir(path: &Path) -> Result<(), &'static str> {
+        check_path(path, true)
+    }
+
+    fn check_path(path: &Path, directory: bool) -> Result<(), &'static str> {
         let mut components = path.components().peekable();
         let Some(Component::Prefix(prefix)) = components.next() else {
             return Err(LOCAL_ERROR);
@@ -85,6 +93,9 @@ mod platform {
         }
         let mut partial = PathBuf::from(prefix.as_os_str());
         partial.push("\\");
+        if directory && components.peek().is_none() {
+            return Ok(());
+        }
         while let Some(component) = components.next() {
             let Component::Normal(name) = component else {
                 return Err(LOCAL_ERROR);
@@ -97,7 +108,13 @@ mod platform {
             if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 return Err(LOCAL_ERROR);
             }
-            if components.peek().is_none() && info.is_file() {
+            if components.peek().is_none()
+                && (if directory {
+                    info.is_dir()
+                } else {
+                    info.is_file()
+                })
+            {
                 return Ok(());
             }
         }
@@ -117,4 +134,4 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub(crate) use platform::{check_local_file, choose_file};
+pub(crate) use platform::{check_local_dir, check_local_file, choose_file};

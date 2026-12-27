@@ -13,6 +13,25 @@
 - 托管项为 OpenConnect、sing-box 和 Codex。v2rayN 仅作为首次导入来源。NetDock 不启动或停止外部代理客户端。
 - 关联项为 Claude Code、Antigravity 和网易 UU。当前支持查询 Codex CLI 和 Claude Code 公开发行版。
 
+## 换机迁移（Windows 导出，Windows 或 Mac 导入）
+
+1. 在旧电脑保存编辑，打开「应用中心 → 配置迁移 → 导出」。选择 sing-box 和／或 Codex 公司 API，设置至少 12 个字符的独立密码，选择一个新文件名。导出可在代理运行时进行。默认包适用两个平台，勾选「仅用于 Mac」可省略 Windows 内核。
+2. 将单个 `.netdock` 文件复制到目标机。请分开保管密码，忘记密码无法找回。仅导入自己生成的可信文件。迁移包包含可用的订阅链接、节点和 ISP 认证，勾选 Codex 时还可能包含公司 API 密钥。请先确认目标设备允许使用这些凭据。
+3. 在新电脑打开同版本 NetDock 的「应用中心 → 配置迁移」，选择「导入」（Mac 默认进入导入页）。选择需要的部分，输入密码并选取文件。核对节点数、端口、服务商和覆盖数量后确认。未勾选或包内缺失的部分保留原状。
+
+**Windows**　导入代理前先停止目标机的托管代理。完整包包含固定版本的内核、DLL、引用的 SRS 规则库、订阅和手动节点、ISP 地址、端口及路由方案。导入会重写规则库和用户目录下的应用路径。请核对其他盘符、程序路径、端口、系统代理及 TUN 设置。自动连接、跳过证书校验的手动确认、Codex 专用分流授权需要在新机重新确认。公司 API 保存到 `CODEX_HOME/netdock/api.toml`，在 Codex 面板手动切换。已有启用中的第三方 API 时请先切回订阅或跳过 Codex。
+
+**macOS**　需在 Mac 上构建桌面版（安装 Node.js 24、Rust 和 Xcode 命令行工具后，在仓库运行 `npm ci` 和 `npm run tauri -- build --bundles app`）。导入代理后，使用本机 sing-box 1.13.14 加载生成的双入口配置。导入结果会显示路径，默认在 `~/Library/Application Support/app.netdock.desktop/singbox/config.json`。例如用以下命令校验和启动已安装的内核。
+
+```sh
+config="$HOME/Library/Application Support/app.netdock.desktop/singbox/config.json"
+sing-box check -c "$config" && sing-box run -c "$config"
+```
+
+Mac 导入保留所选代理链、网站分流和本地入口，跳过 Windows 可执行文件、进程规则、TUN 和系统代理接管。NetDock 在 Mac 上只生成配置，需自行启动代理并设置客户端。勾选 Codex 时，请先退出 Codex。确认导入会合并公司服务商和模型字段到本机 `config.toml`，保留项目、插件和工具设置。模型清单如有引用会迁移到 `netdock/models.json` 并重写路径。环境变量形式的密钥需要在新机另行设置。
+
+**数据范围**　不迁移 OpenConnect 方案、凭据、专用内网配置、证书文件、Codex 登录状态、聊天、日志或系统代理恢复记录。公司 API 优先取自当前配置，否则取 NetDock 的公司备份。迁移包使用压缩和 AES-256-GCM 加密，导出后回读校验。导入时先校验再确认，替换的文件在原目录保留 `原文件名.唯一编号.bak`，写入失败时尝试回滚。**本机配置与这些备份可能包含明文凭据**，不要提交、上传或分享。手动恢复前请退出相关程序，将同一编号的备份还原到各自原名。
+
 ## Codex（Windows 桌面包）
 
 在「应用中心 → Codex」中可先点「一键预检」，核对公司 VPN、TLS 和固定 ISP 入口。公司模式还检查普通 Proxy。预检不会改写配置或发起登录。**切换和重新核验会请求 Codex 桌面端正常退出并重新打开，先保存工作并等待现有任务结束。** 若桌面端拒绝退出或进程归属不明，切换中止，不强制结束进程。

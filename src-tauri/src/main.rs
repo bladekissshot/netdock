@@ -2,6 +2,8 @@
 
 mod bindings;
 mod codex;
+#[cfg(any(windows, target_os = "macos"))]
+mod migration;
 mod network;
 mod oc;
 mod singbox;
@@ -24,6 +26,27 @@ async fn network_snapshot(
 }
 
 struct BindingAccess(Mutex<()>);
+
+#[tauri::command]
+async fn migrate_config(
+    app: AppHandle,
+    options: serde_json::Value,
+    password: String,
+) -> Result<String, String> {
+    let password = zeroize::Zeroizing::new(password);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let options = serde_json::from_value(options).map_err(|_| "迁移选项不正确")?;
+        tauri::async_runtime::spawn_blocking(move || migration::run(app, options, password))
+            .await
+            .map_err(|_| "迁移中断，请检查本机配置".to_string())?
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (app, options, password);
+        Err("仅支持 Windows 和 macOS".into())
+    }
+}
 
 #[tauri::command]
 async fn codex_manage(app: AppHandle, action: String) -> Result<serde_json::Value, String> {
@@ -210,6 +233,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            migrate_config,
             network_snapshot,
             codex_manage,
             singbox,

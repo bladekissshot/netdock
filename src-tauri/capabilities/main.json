@@ -3,5 +3,5 @@
   "identifier": "main",
   "description": "Local main window: interface sampling, sing-box and OpenConnect.",
   "windows": ["main"],
-  "permissions": ["allow-network-snapshot", "allow-singbox", "allow-openconnect", "allow-codex"]
+  "permissions": ["allow-network-snapshot", "allow-singbox", "allow-openconnect", "allow-codex", "allow-migration"]
 }

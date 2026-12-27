@@ -19,6 +19,7 @@ playwright-report/
 *.deb
 *.rpm
 *.zip
+*.netdock
 *.7z
 *.tar.gz
 *.sig

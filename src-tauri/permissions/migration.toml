@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-migration"
+description = "Transfer NetDock settings through a native encrypted file picker."
+commands.allow = ["migrate_config"]
