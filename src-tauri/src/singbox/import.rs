@@ -1,6 +1,7 @@
 //! Read-only adapter for the v2rayN 7.22.x SQLite schema and its active sing-box
 //! route/DNS template. Only catalog is intended for IPC. The rest contains secrets.
 use super::{BaseRule, Plan};
+mod landings;
 pub(super) mod live;
 pub(super) mod pool;
 mod routes;
@@ -46,6 +47,14 @@ struct Record {
     name: String,
     subscription: String,
     managed: bool,
+    // The gateway hostname and its public exit can differ. Keep the pin out
+    // of the SOCKS outbound passed to sing-box.
+    #[serde(
+        default,
+        rename = "expectedIp",
+        skip_serializing_if = "Option::is_none"
+    )]
+    expected_ip: Option<std::net::IpAddr>,
     outbound: Value,
 }
 
@@ -55,6 +64,63 @@ pub struct Node {
 }
 
 impl Snapshot {
+    // Return only the requested paths. No routing rules, active selectors or
+    // fallback to a direct connection belong in a connectivity sample.
+    pub(super) fn probe_paths(
+        &self,
+        ids: &[String],
+        landing: Option<&str>,
+    ) -> Result<(Vec<Value>, Vec<String>)> {
+        const INVALID: &str = "测试线路已变化，请刷新节点列表";
+        if !(1..=8).contains(&ids.len()) || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+            return Err("每次可并行测试 1 至 8 条不同线路".into());
+        }
+        let records: BTreeMap<_, _> = self
+            .nodes
+            .iter()
+            .map(|r| (r.id.as_str(), &r.outbound))
+            .collect();
+        let endpoint = landing
+            .map(|id| {
+                records
+                    .get(id)
+                    .copied()
+                    .filter(|n| n["type"] == "socks")
+                    .ok_or(INVALID)
+            })
+            .transpose()?;
+        let auto = endpoint.is_some() && ids.len() == 1 && ids[0].is_empty();
+        let mut out = Vec::new();
+        let mut targets = Vec::new();
+        for (i, id) in (if auto { &self.isp } else { ids }).iter().enumerate() {
+            if !auto
+                && !array(&self.catalog[if endpoint.is_some() { "isp" } else { "nodes" }])?
+                    .iter()
+                    .any(|n| n["id"] == *id)
+            {
+                return Err(INVALID.into());
+            }
+            let mut hop = records.get(id.as_str()).copied().ok_or(INVALID)?.clone();
+            let mut target = format!("hop-{i}");
+            hop["tag"] = json!(target);
+            out.push(hop);
+            if let Some(landing) = endpoint {
+                let mut end = landing.clone();
+                end["detour"] = json!(target);
+                target = format!("path-{i}");
+                end["tag"] = json!(target);
+                out.push(end);
+            }
+            targets.push(target);
+        }
+        if auto {
+            out.push(json!({"type":"urltest","tag":"auto","outbounds":targets,
+                "url":"https://www.google.com/generate_204"}));
+            targets = vec!["auto".into()];
+        }
+        Ok((out, targets))
+    }
+
     // Manual entries may belong to a subscription folder. They are not
     // replaced during refresh and do not count towards its downloaded nodes.
     pub(super) fn subscription_counts(&self) -> BTreeMap<&str, usize> {
@@ -201,25 +267,37 @@ impl Profile {
     }
 }
 
-fn resolve_chain(profiles: &[Profile]) -> Result<(&Profile, &Profile)> {
-    let mut chains = profiles.iter().filter(|p| p.kind == 102);
-    let chain = chains.next().ok_or(GROUP)?;
-    if chains.next().is_some() {
+fn resolve_chain<'a>(profiles: &'a [Profile], core: &Value) -> Result<(&'a Profile, &'a Profile)> {
+    let active = array(&core["outbounds"])?
+        .iter()
+        .find(|o| o["type"] == "socks")
+        .ok_or(GROUP)?;
+    let mut matches = profiles
+        .iter()
+        .filter(|p| p.kind == 102)
+        .filter_map(|chain| {
+            let (group_id, landing_id) = chain.extra["ChildItems"]
+                .as_str()
+                .and_then(|ids| ids.split_once(','))?;
+            let group = profiles
+                .iter()
+                .find(|p| p.id == group_id && p.kind == 101)?;
+            let landing = profiles
+                .iter()
+                .find(|p| p.id == landing_id && p.kind == 4)?;
+            same_landing(active, &landing.outbound).then_some((landing, group))
+        });
+    let selected = matches.next().ok_or(GROUP)?;
+    if matches.next().is_some() {
         return Err(GROUP.into());
     }
-    let (group_id, landing_id) = chain.extra["ChildItems"]
-        .as_str()
-        .and_then(|ids| ids.split_once(','))
-        .ok_or(GROUP)?;
-    let group = profiles
+    Ok(selected)
+}
+
+fn same_landing(a: &Value, b: &Value) -> bool {
+    ["server", "server_port", "username", "password"]
         .iter()
-        .find(|p| p.id == group_id && p.kind == 101)
-        .ok_or(GROUP)?;
-    let landing = profiles
-        .iter()
-        .find(|p| p.id == landing_id && p.kind == 4)
-        .ok_or(GROUP)?;
-    Ok((landing, group))
+        .all(|k| a[*k] == b[*k])
 }
 
 pub fn read(dir: &Path) -> Result<Snapshot> {
@@ -274,7 +352,7 @@ pub fn read(dir: &Path) -> Result<Snapshot> {
             routing_archive.push(json!({"id":id,"name":name,"active":active,"rules":parsed}));
         }
     }
-    let (landing, group) = resolve_chain(&profiles)?;
+    let (landing, group) = resolve_chain(&profiles, &core)?;
     let template = template(dir, &core, &landing.outbound)?;
     let mut snapshot = Snapshot {
         catalog: Value::Null,
@@ -295,6 +373,7 @@ pub fn read(dir: &Path) -> Result<Snapshot> {
                 name: p.name,
                 subscription: p.subscription,
                 managed: p.managed,
+                expected_ip: None,
                 outbound: p.outbound,
             })
             .collect(),
@@ -341,12 +420,23 @@ pub fn refresh_catalog(snapshot: &mut Snapshot) -> Result<()> {
         .build()
         .map_err(|_| GROUP)?;
     let mut available = Vec::new();
+    let mut landings = Vec::new();
     let mut paths = Vec::new();
     let mut ids = HashSet::new();
     snapshot.isp.clear();
     for record in &snapshot.nodes {
         if record.id.is_empty() || !ids.insert(&record.id) {
             return Err("节点 ID 为空或重复".into());
+        }
+        if record.outbound["type"] == "socks" {
+            let name = label(
+                &record.name,
+                &format!("落地 {}", landings.len() + 1),
+                &sensitive,
+            );
+            landings
+                .push(json!({"id":record.id,"name":name,"primary":record.id==snapshot.landing}));
+            continue;
         }
         let Some(protocol) = protocol(&record.outbound) else {
             if record.managed {
@@ -369,14 +459,10 @@ pub fn refresh_catalog(snapshot: &mut Snapshot) -> Result<()> {
             paths.push(json!({"id":record.id,"name":name,"insecure":insecure}));
         }
     }
-    if paths.is_empty()
-        || !snapshot
-            .nodes
-            .iter()
-            .any(|r| r.id == snapshot.landing && r.outbound["type"] == "socks")
-    {
+    if paths.is_empty() || !landings.iter().any(|l| l["primary"] == true) {
         return Err(GROUP.into());
     }
+    landings.sort_by_key(|l| l["primary"] != true);
     if !available.iter().any(|p| p["id"] == snapshot.default_node) {
         return Err("默认节点不在当前订阅中，请检查 defaultNode".into());
     }
@@ -389,7 +475,7 @@ pub fn refresh_catalog(snapshot: &mut Snapshot) -> Result<()> {
         .map(Vec::len)
         .sum();
     snapshot.catalog = json!({"nodes":available,"groups":groups,"defaultNode":snapshot.default_node,
-        "isp":paths,"rules":rules,"archives":archives,"routes":snapshot.routing_archive.len(),"ruleCount":count,"apps":apps});
+        "isp":paths,"landings":landings,"rules":rules,"archives":archives,"routes":snapshot.routing_archive.len(),"ruleCount":count,"apps":apps});
     Ok(())
 }
 
@@ -436,6 +522,7 @@ pub fn replace(snapshot: &mut Snapshot, updates: Vec<(String, Vec<Node>)>) -> Re
                 name: node.name,
                 subscription: id.clone(),
                 managed: true,
+                expected_ip: None,
                 outbound: node.outbound,
             });
         }
@@ -463,9 +550,7 @@ fn template(dir: &Path, core: &Value, landing: &Value) -> Result<Value> {
     let socks: Vec<_> = old.iter().filter(|o| o["type"] == "socks").collect();
     if socks.is_empty()
         || socks.iter().any(|o| {
-            ["server", "server_port", "username", "password"]
-                .iter()
-                .any(|k| o[*k] != landing[*k])
+            !same_landing(o, landing)
                 || !old.iter().any(|h| {
                     h["tag"] == o["detour"]
                         && matches!(h["type"].as_str(), Some("anytls" | "vless"))
@@ -788,11 +873,13 @@ fn outbounds(snapshot: &Snapshot, plan: &Plan) -> Result<Vec<Value>> {
     if paths.is_empty() {
         return Err("所选 ISP 前置线路已不存在，请重新选择".into());
     }
-    if plan.isp.is_empty() {
-        out.push(json!({"type":"urltest","tag":"isp","outbounds":paths,"interrupt_exist_connections":false}));
+    let kind = if plan.isp.is_empty() {
+        "urltest"
     } else {
-        out.push(json!({"type":"selector","tag":"isp","outbounds":paths,"interrupt_exist_connections":false}));
-    }
+        "selector"
+    };
+    out.push(json!({"type":kind,"tag":pool::ISP_CHAIN,"outbounds":paths,"interrupt_exist_connections":false}));
+    out.push(pool::isp_selector(plan.isp_bypass));
     Ok(out)
 }
 
@@ -939,11 +1026,11 @@ pub(super) fn compile_with(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{AppRule, DomainRule};
     use super::*;
 
-    fn profile() -> Snapshot {
+    pub(crate) fn profile() -> Snapshot {
         let mut data: Snapshot = serde_json::from_value(json!({
             "subscriptions":[{"id":"a","name":"Test","url":"https://example.invalid/private-source"}],
             "defaultNode":"one","ispSource":"a","ispFilter":"^route","landing":"fixed-id",
@@ -971,6 +1058,190 @@ mod tests {
         })).unwrap();
         refresh_catalog(&mut data).unwrap();
         data
+    }
+
+    #[test]
+    fn landing_edits_keep_one_selected_endpoint_and_never_export_auth() {
+        let mut s = profile();
+        let active = compile(&s, &Plan::default()).unwrap();
+        let input = json!({"name":"Second","server":"192.0.2.9","port":1080,
+            "username":"dummy-new","password":"test-only","clearAuth":false,"id":""});
+        s.change_landing("saveLanding", input.clone(), None)
+            .unwrap();
+        assert_eq!(s.landing, "fixed-id");
+        assert!(s
+            .change_landing("saveLanding", input.clone(), None)
+            .is_err());
+        let mut edit = input;
+        let id = s.nodes.last().unwrap().id.clone();
+        edit["id"] = json!(id);
+        edit["username"] = json!("");
+        edit["password"] = json!("");
+        edit["name"] = json!("Alternate");
+        s.change_landing("saveLanding", edit.clone(), None).unwrap();
+        assert_eq!(s.nodes.last().unwrap().outbound["password"], "test-only");
+        edit["server"] = json!("192.0.2.8");
+        assert!(s.change_landing("saveLanding", edit.clone(), None).is_err());
+        s.change_landing("useLanding", json!({"id":id}), Some(&active))
+            .unwrap();
+        let list = s.landing_list(Some((&active, Some("192.0.2.1".parse().unwrap()))));
+        let rows = list["entries"].as_array().unwrap();
+        assert_eq!(rows.iter().filter(|n| n["primary"] == true).count(), 1);
+        assert_eq!(rows[0]["live"], true);
+        assert_eq!(rows[1]["primary"], true);
+        assert!(!list.to_string().contains("dummy-") && !list.to_string().contains("test-only"));
+        let mut saved: Snapshot = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        refresh_catalog(&mut saved).unwrap();
+        let out = pool::Pool::new(&saved)
+            .unwrap()
+            .compile(&Plan::default())
+            .unwrap();
+        let socks: Vec<_> = out.iter().filter(|n| n["type"] == "socks").collect();
+        assert_eq!(socks.len(), 2);
+        assert!(socks
+            .iter()
+            .all(|n| n["server"] == "192.0.2.9" && n["detour"].is_string()));
+        let next = json!({"outbounds":out});
+        let previous = json!({"id":"fixed-id"});
+        assert!(s
+            .change_landing("deleteLanding", previous.clone(), Some(&active))
+            .is_err());
+        assert!(s
+            .change_landing("deleteLanding", json!({"id":id}), None)
+            .is_err());
+        s.change_landing("deleteLanding", previous, Some(&next))
+            .unwrap();
+        edit["clearAuth"] = json!(true);
+        s.change_landing("saveLanding", edit, None).unwrap();
+        assert_eq!(s.landing_list(None)["entries"][0]["auth"], false);
+        assert_eq!(s.catalog["landings"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn gateways_keep_a_separate_exit_per_port_and_reject_unpinned_hosts() {
+        let mut s = profile();
+        let mut edit = json!({"name":"Gateway","server":"ISP.Example.org","port":10001,
+            "username":"dummy-new","password":"test-only","clearAuth":false,"id":""});
+        assert!(s.change_landing("saveLanding", edit.clone(), None).is_err());
+        edit["expectedIp"] = json!("192.0.2.42");
+        for bad in [
+            "https://host.example",
+            "user@host.example",
+            "0.0.0.0",
+            "999.1.1.1",
+            "foo..example",
+        ] {
+            edit["server"] = json!(bad);
+            assert!(s.change_landing("saveLanding", edit.clone(), None).is_err());
+        }
+        edit["server"] = json!("ISP.Example.org");
+        s.change_landing("saveLanding", edit.clone(), None).unwrap();
+        let id = s.nodes.last().unwrap().id.clone();
+        edit["server"] = json!("isp.example.org.");
+        assert!(s.change_landing("saveLanding", edit.clone(), None).is_err());
+        edit["port"] = json!(10002);
+        edit["expectedIp"] = json!("192.0.2.43");
+        s.change_landing("saveLanding", edit.clone(), None).unwrap();
+        s.change_landing("useLanding", json!({"id":id}), None)
+            .unwrap();
+        let build = |s: &Snapshot| json!({"outbounds":pool::Pool::new(s).unwrap().compile(&Plan::default()).unwrap()});
+        let active = build(&s);
+        let expected = s.landing_ip(&active);
+        assert_eq!(expected, Some("192.0.2.42".parse().unwrap()));
+        assert!(!active.to_string().contains("expectedIp"));
+        let (out, _) = s.probe_paths(&["two".into()], Some(&id)).unwrap();
+        assert_eq!(out[1]["server"], "isp.example.org");
+        assert_eq!(out[1]["server_port"], 10001);
+        assert_eq!(out[1]["detour"], "hop-0");
+        edit["id"] = json!(id);
+        edit["port"] = json!(10001);
+        s.change_landing("saveLanding", edit, Some(&active))
+            .unwrap();
+        assert!(
+            pool::Pool::new(&s).unwrap().missing(&active)["isp"]
+                .as_array()
+                .unwrap()
+                .len()
+                > 0
+        );
+        assert_eq!(
+            s.landing_ip(&build(&s)),
+            Some("192.0.2.43".parse().unwrap())
+        );
+        let list = s.landing_list(Some((&active, expected)));
+        assert!(!list["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["live"] == true));
+        assert!(!list.to_string().contains("test-only"));
+    }
+
+    #[test]
+    fn probes_pin_each_hop_and_landing_without_changing_selection() {
+        let mut s = profile();
+        let mut extra = s.nodes.last().unwrap().clone();
+        extra.id = "second".into();
+        extra.outbound["server"] = json!("192.0.2.2");
+        extra.name = "192.0.2.2".into();
+        s.nodes.push(extra);
+        refresh_catalog(&mut s).unwrap();
+        assert_eq!(s.catalog["landings"][0]["id"], "fixed-id");
+        assert_eq!(s.catalog["landings"][1]["id"], "second");
+        assert!(!s.catalog.to_string().contains("192.0.2."));
+        let ids = ["two".to_owned(), "one".to_owned()];
+        let (plain, routes) = s.probe_paths(&ids, None).unwrap();
+        assert_eq!(routes, ["hop-0", "hop-1"]);
+        assert_eq!(plain.len(), 2);
+        assert_eq!(plain[0]["type"], "vless");
+        let (paths, routes) = s.probe_paths(&ids, Some("second")).unwrap();
+        assert_eq!(routes, ["path-0", "path-1"]);
+        for (i, path) in paths.chunks_exact(2).enumerate() {
+            assert_eq!(path[0], plain[i]);
+            assert_eq!(path[1]["detour"], path[0]["tag"]);
+            assert_eq!(path[1]["server"], "192.0.2.2");
+        }
+        let (auto, routes) = s.probe_paths(&[String::new()], Some("fixed-id")).unwrap();
+        assert_eq!(routes, ["auto"]);
+        assert_eq!(auto[4]["outbounds"], json!(["path-0", "path-1"]));
+        assert_eq!(s.landing, "fixed-id");
+        assert!(s.probe_paths(&ids, Some("one")).is_err());
+        assert!(s.probe_paths(&["second".into()], None).is_err());
+        assert!(s.probe_paths(&["missing".into()], Some("second")).is_err());
+        assert!(s.probe_paths(&["one".into(), "one".into()], None).is_err());
+        assert!(s.probe_paths(&[], None).is_err());
+        assert!(s
+            .probe_paths(&(0..9).map(|n| n.to_string()).collect::<Vec<_>>(), None)
+            .is_err());
+    }
+
+    #[test]
+    fn isp_bypass_only_redirects_the_shared_selector() {
+        let source = profile();
+        for hop in ["", "two"] {
+            let mut plan = Plan {
+                node: "two".into(),
+                isp: hop.into(),
+                domains: vec![domain("suffix", "pinned.invalid", "isp")],
+                ..Default::default()
+            };
+            let build =
+                |p: &Plan| compile_with(&source, p, Some(&mut live::Sets::default())).unwrap();
+            let original = build(&plan);
+            plan.isp_bypass = true;
+            let mut bypassed = build(&plan);
+            let selector = bypassed["outbounds"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|o| o["tag"] == "isp")
+                .unwrap();
+            assert_eq!(selector["default"], "proxy");
+            selector["default"] = json!(pool::ISP_CHAIN);
+            assert!(bypassed == original);
+            plan.isp_bypass = false;
+            assert!(build(&plan) == original);
+        }
     }
 
     #[test]

@@ -67,7 +67,7 @@ impl Controller {
     }
 
     fn request(&self, group: &str, next: Option<&str>) -> Result<String, String> {
-        if !matches!(group, "proxy" | "isp" | "nd-provider") {
+        if !matches!(group, "proxy" | "isp" | "nd-isp-chain" | "nd-provider") {
             return Err(FAILED.into());
         }
         let dest = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));

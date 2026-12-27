@@ -390,6 +390,10 @@ pub fn check(exe: &Path, config: &Value) -> Result<(), String> {
 }
 
 fn listening(pid: u32, ports: [u16; 2], managed: bool) -> bool {
+    owns_listeners(pid, &ports, managed)
+}
+
+fn owns_listeners(pid: u32, ports: &[u16], managed: bool) -> bool {
     // The Windows TCP table is a DWORD count followed by DWORD-aligned rows.
     let mut table = vec![0u32; 2048];
     for _ in 0..3 {
@@ -429,6 +433,63 @@ fn listening(pid: u32, ports: [u16; 2], managed: bool) -> bool {
             && (!managed || owns(super::system::MANAGED_IP.octets(), ports[0]));
     }
     false
+}
+
+// A short-lived, non-elevated core for one batch. Only generated loopback
+// listeners are used. Dropping its private job releases them on every exit.
+pub(super) fn probe_lines(
+    exe: &Path,
+    outbounds: Vec<Value>,
+    targets: &[String],
+    sample: fn(u16) -> Option<u64>,
+) -> Result<Vec<Option<u64>>, String> {
+    use serde_json::json;
+    use std::{net::TcpListener, sync::Mutex};
+    static BATCH: Mutex<()> = Mutex::new(());
+    let _guard = BATCH
+        .try_lock()
+        .map_err(|_| "上一次线路测试尚未结束，请稍后重试")?;
+    let mut reserved = Vec::new();
+    let mut ports = Vec::new();
+    let mut inbounds = Vec::new();
+    let mut rules = Vec::new();
+    for (i, target) in targets.iter().enumerate() {
+        let socket = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| FAILED)?;
+        let port = socket.local_addr().map_err(|_| FAILED)?.port();
+        reserved.push(socket);
+        ports.push(port);
+        let tag = format!("sample-{i}");
+        inbounds.push(json!({"type":"mixed","tag":tag,"listen":"127.0.0.1","listen_port":port}));
+        rules.push(json!({"inbound":[tag],"outbound":target}));
+    }
+    let cfg = json!({
+        "log":{"disabled":true},"inbounds":inbounds,"outbounds":outbounds,
+        "dns":{"servers":[{"type":"local","tag":"local"}]},
+        "route":{"default_domain_resolver":"local","auto_detect_interface":true,"rules":rules}
+    });
+    drop(reserved);
+    let mut core = Core::spawn(exe, &cfg, false, false)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !owns_listeners(core.child.id(), &ports, false) {
+        if core.child.try_wait().map_err(|_| FAILED)?.is_some() {
+            return Err(CORE_EXIT.into());
+        }
+        if Instant::now() >= deadline {
+            return Err("测试端口启动超时，请重试".into());
+        }
+        thread::sleep(TICK);
+    }
+    let results = thread::scope(|scope| {
+        let tasks: Vec<_> = ports
+            .into_iter()
+            .map(|port| scope.spawn(move || sample(port)))
+            .collect();
+        tasks
+            .into_iter()
+            .map(|t| t.join().unwrap_or(None))
+            .collect()
+    });
+    Ok(results)
 }
 
 // Read alias and status from the same snapshot. During Wintun teardown the
@@ -642,6 +703,7 @@ mod tests {
     #[test]
     #[ignore = "pinned local core with mock loopback selectors only"]
     fn local_switch_selectors() -> Result<(), String> {
+        use super::super::import::pool::{isp_selector, ISP_CHAIN};
         use std::net::{TcpListener, TcpStream};
         let dir = PathBuf::from(std::env::var_os("NETDOCK_CHECK_DIR").unwrap());
         let bind = || TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -652,22 +714,24 @@ mod tests {
         let config = json!({"inbounds":[
             {"type":"mixed","tag":"normal","listen":"127.0.0.1","listen_port":ports[0]},
             {"type":"mixed","tag":"fixed","listen":"127.0.0.1","listen_port":ports[1]}],
-            "outbounds":[group("proxy"),group("isp"),{"type":"selector","tag":"nd-provider","outbounds":["proxy","isp"],"default":"proxy"},
+            "outbounds":[group("proxy"),group(ISP_CHAIN),isp_selector(false),{"type":"selector","tag":"nd-provider","outbounds":["proxy","isp"],"default":"proxy"},
                 {"type":"http","tag":"x","server":"127.0.0.1","server_port":port(&x)},
                 {"type":"http","tag":"y","server":"127.0.0.1","server_port":port(&y)}],
-            "route":{"rules":[{"inbound":["fixed"],"outbound":"isp"}],"final":"proxy"}});
+            "route":{"rules":[{"inbound":["fixed"],"outbound":"isp"},
+                {"domain":["site.invalid"],"outbound":"isp"},
+                {"domain":["app.invalid"],"outbound":"nd-provider"}],"final":"proxy"}});
         drop((a, b));
         let mut run = start(&super::super::storage::exe(&dir), &config, false, ports)?;
         for item in [&x, &y] {
             item.set_nonblocking(true).unwrap();
         }
-        let probe = |port: u16, expected: &TcpListener| {
+        let connect = |port: u16, host: &str, expected: &TcpListener| {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            stream
-                .write_all(
-                    b"CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n",
-                )
-                .unwrap();
+            write!(
+                stream,
+                "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n"
+            )
+            .unwrap();
             let until = Instant::now() + Duration::from_secs(3);
             loop {
                 if let Ok((peer, _)) = expected.accept() {
@@ -677,6 +741,7 @@ mod tests {
                 thread::sleep(TICK);
             }
         };
+        let probe = |port, expected: &TcpListener| connect(port, "example.invalid", expected);
         let (mut client, mut upstream) = probe(ports[0], &x);
         upstream.set_nonblocking(false).unwrap();
         upstream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
@@ -684,8 +749,15 @@ mod tests {
         probe(ports[0], &y);
         probe(ports[1], &x);
         run.select("nd-provider", "isp")?;
+        for (target, expected) in [(ISP_CHAIN, &x), ("proxy", &y), (ISP_CHAIN, &x)] {
+            run.select("isp", target)?;
+            probe(ports[1], expected);
+            connect(ports[0], "site.invalid", expected);
+            connect(ports[0], "app.invalid", expected);
+            probe(ports[0], &y);
+        }
         run.select("nd-provider", "proxy")?;
-        run.select("isp", "y")?;
+        run.select(ISP_CHAIN, "y")?;
         probe(ports[1], &y);
         assert!(run.select("proxy", "missing").is_err());
         probe(ports[0], &y);

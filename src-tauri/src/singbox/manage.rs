@@ -4,7 +4,7 @@ use super::{
     office, runtime, startup, steam, storage, subscriptions, system, Plan,
 };
 use crate::{bindings, oc, BindingAccess};
-use import::pool::{unsafe_tls, Pool};
+use import::pool::{isp_selector, unsafe_tls, Pool, ISP_CHAIN};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -23,9 +23,33 @@ const DEV: &str = "请使用打包后的 Windows 桌面应用";
 const NO_SOURCE: &str = "请先导入本机配置，或重新加载有效的 profile.json 和 plan.json";
 const DIR: &str = "无法访问 sing-box 本地配置目录";
 
+enum Activation {
+    AutoConnect,
+    Explicit,
+}
+
+impl Activation {
+    fn check_tls(self, plan: &Plan, cfg: &Value) -> Result<(), String> {
+        // Resume the saved selection without recording consent for later manual changes.
+        if matches!(self, Self::Explicit) && !plan.accept_insecure && unsafe_tls(cfg) {
+            return Err(TLS.into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct Controller(Mutex<State>);
+impl Controller {
+    pub(crate) fn isp_bypassed(&self, app: &AppHandle) -> Result<bool, String> {
+        let mut state = self.0.try_lock().map_err(|_| BUSY)?;
+        state.init(&root(app)?);
+        Ok(state.plan.isp_bypass)
+    }
+}
 struct Active {
+    // Pin the expected exit to the running core, even across pending edits and rollback.
+    landing_ip: Option<std::net::IpAddr>,
     id: uuid::Uuid,
     sample: startup::Sample,
     running: runtime::Running,
@@ -370,11 +394,15 @@ pub(crate) struct CodexRoute {
     pub port: u16,
     pub ip: std::net::IpAddr,
     pub protected: bool,
+    pub isp_bypass: bool,
     pub api: bool,
     pub normal_port: u16,
 }
 impl CodexRoute {
     pub fn verify(self) -> Result<(), String> {
+        if self.isp_bypass {
+            return Err("ISP 已熔断，当前使用 Proxy，无法核验日本静态 IP。".into());
+        }
         match system::trace(self.port) {
             Some((addr, true)) if addr == self.ip => Ok(()),
             Some(_) => Err("出口不符合预期的日本静态 IP，未放行登录".into()),
@@ -386,23 +414,14 @@ fn route(active: &mut Active) -> Option<CodexRoute> {
     if !active.running.alive() {
         return None;
     }
-    let mut socks = active.config["outbounds"]
-        .as_array()?
-        .iter()
-        .filter(|v| v["type"] == "socks");
-    let ip = socks.next()?["server"]
-        .as_str()?
-        .parse::<std::net::IpAddr>()
-        .ok()?;
-    if !socks.all(|n| n["server"].as_str().and_then(|v| v.parse().ok()) == Some(ip)) {
-        return None;
-    }
+    let ip = active.landing_ip?;
     let tun = active.plan.tun && runtime::tun_up();
     Some(CodexRoute {
         id: active.id,
         port: active.plan.isp_port,
         ip,
-        protected: active.plan.codex_isp && tun,
+        protected: active.plan.codex_isp && tun && !active.plan.isp_bypass,
+        isp_bypass: active.plan.isp_bypass,
         api: active.plan.codex_api && tun,
         normal_port: active.plan.port,
     })
@@ -447,14 +466,8 @@ impl CodexRoute {
             self.api
         }
     }
-    pub fn verify_normal(self) -> Result<std::net::IpAddr, String> {
-        match system::trace(self.normal_port) {
-            Some((ip, _)) if ip == self.ip => {
-                Err("普通代理仍与固定 ISP 使用同一出口，请核对机场节点".into())
-            }
-            Some((ip, _)) => Ok(ip),
-            None => Err("未能确认普通代理入口可用，请检查机场节点".into()),
-        }
+    pub fn normal_reachable(self) -> bool {
+        system::egress(self.normal_port).is_some()
     }
 }
 
@@ -488,7 +501,7 @@ pub(crate) fn with_codex_route<T>(
     let previous = state
         .active
         .as_ref()
-        .map(|a| (a.plan.clone(), a.config.clone()));
+        .map(|a| (a.plan.clone(), a.config.clone(), a.landing_ip));
     let mut plan = saved.clone();
     set_codex_mode(&mut plan, subscription);
     let cfg = compile(state.source.as_ref().ok_or(NO_SOURCE)?, &plan)?;
@@ -496,7 +509,7 @@ pub(crate) fn with_codex_route<T>(
     if crate::codex::cancelled(app) {
         return Err("操作已取消".into());
     }
-    let hot = previous.as_ref().is_some_and(|(old, prior)| {
+    let hot = previous.as_ref().is_some_and(|(old, prior, _)| {
         let mut changed = old.clone();
         set_codex_mode(&mut changed, subscription);
         old.tun
@@ -525,7 +538,7 @@ pub(crate) fn with_codex_route<T>(
         state.plan = plan;
         Ok(())
     } else {
-        state.activate(&dir, plan, &cfg, app)
+        state.activate(&dir, plan, &cfg, app, Activation::Explicit)
     };
     let current = state.active.as_mut().and_then(route);
     if let (Err(error), Some(_)) = (&started, &state.active) {
@@ -544,7 +557,7 @@ pub(crate) fn with_codex_route<T>(
     let restored = (|| -> Result<(), String> {
         let previous = previous.filter(|_| !exiting(app));
         if hot {
-            let (plan, config) = previous.ok_or(BUSY)?;
+            let (plan, config, _) = previous.ok_or(BUSY)?;
             state.active.as_mut().ok_or(NO_SOURCE)?.update(
                 &dir,
                 plan,
@@ -555,12 +568,12 @@ pub(crate) fn with_codex_route<T>(
             state.plan = saved;
             return Ok(());
         }
-        state.stop_for(&dir, previous.as_ref().map(|(plan, _)| plan))?;
+        state.stop_for(&dir, previous.as_ref().map(|(plan, _, _)| plan))?;
         let restore_file = storage::save(&dir.join(storage::PLAN), &saved);
         state.plan = saved;
         state.missing = pending;
-        if let Some((plan, config)) = previous {
-            state.launch(&dir, plan, &config)?;
+        if let Some((plan, config, ip)) = previous {
+            state.launch(&dir, plan, &config, ip)?;
         }
         restore_file
     })();
@@ -581,36 +594,33 @@ pub(crate) fn with_codex_route<T>(
         }
     }
 }
-fn probe(plan: &Plan, config: &Value) -> String {
+fn probe(plan: &Plan, expected: Option<std::net::IpAddr>) -> String {
     let (normal, fixed) = thread::scope(|s| {
         let first = s.spawn(|| system::probe(plan.port));
         let mut fixed = system::probe(plan.isp_port);
         // The first dial may precede urltest's first successful chain selection.
-        if plan.isp.is_empty() && fixed == "未收到 HTTPS 204" {
+        if !plan.isp_bypass && plan.isp.is_empty() && fixed == "未收到 HTTPS 204" {
             thread::sleep(Duration::from_secs(2));
             fixed = system::probe(plan.isp_port);
         }
         (first.join().unwrap_or_else(|_| "测试失败".into()), fixed)
     });
+    if plan.isp_bypass {
+        return format!("常规入口 {normal} · ISP 入口（已熔断，走 Proxy）{fixed}。可在「订阅」单独测试 ISP 地址。");
+    }
     let (a, b) = thread::scope(|s| {
         let first = s.spawn(|| system::egress(plan.port));
         let other = system::egress(plan.isp_port);
         (first.join().unwrap_or(None), other)
     });
-    let expected = config["outbounds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|o| o["type"] == "socks")
-        .and_then(|o| o["server"].as_str()?.parse::<std::net::IpAddr>().ok());
     let route = match (a, b) {
         (Some(x), Some(y)) if x == y => "两入口观测到相同出口，请检查规则",
         (Some(_), Some(_)) => "两入口出口不同",
         _ => "未能对比两个出口",
     };
     let landing = match (b, expected) {
-        (Some(x), Some(y)) if x == y => "ISP 公网 IP 与落地地址一致",
-        (Some(_), Some(_)) => "ISP 公网 IP 与落地地址不同，请核对供应商出口",
+        (Some(x), Some(y)) if x == y => "ISP 公网 IP 与预期出口一致",
+        (Some(_), Some(_)) => "ISP 公网 IP 与预期出口不同，请核对供应商出口",
         _ => "未确认 ISP 公网 IP",
     };
     format!("常规入口 {normal} · ISP 入口 {fixed}。{route}。{landing}。")
@@ -644,7 +654,8 @@ impl Active {
         let out = self.config["outbounds"].as_array().ok_or(NO_SOURCE)?;
         for (lane, group) in [
             ("node", "proxy"),
-            ("isp", "isp"),
+            ("isp", ISP_CHAIN),
+            ("ispBypass", "isp"),
             ("provider", "nd-provider"),
         ] {
             if action != lane && (action != "apply" || lane == "provider") {
@@ -688,7 +699,7 @@ impl Active {
                 system::change(dir, &self.plan, &plan)?;
                 changed_windows = true;
             }
-            if matches!(action, "node" | "isp") {
+            if matches!(action, "node" | "isp" | "ispBypass") {
                 persist()
             } else {
                 self.rules.update(&mut self.config, next, persist)
@@ -707,7 +718,7 @@ impl Active {
         }
         if !changes.is_empty() {
             self.id = uuid::Uuid::new_v4();
-            if action != "provider" {
+            if !matches!(action, "provider" | "ispBypass") {
                 self.sample = startup::begin(plan.port);
             }
         }
@@ -809,7 +820,13 @@ impl State {
         };
         Ok(())
     }
-    fn launch(&mut self, dir: &Path, plan: Plan, config: &Value) -> Result<(), String> {
+    fn launch(
+        &mut self,
+        dir: &Path,
+        plan: Plan,
+        config: &Value,
+        landing_ip: Option<std::net::IpAddr>,
+    ) -> Result<(), String> {
         let mut live = config.clone();
         let rules = runtime::live::Session::prepare(dir, &mut live)?;
         let mut ipv6 = fallback::Session::prepare(&mut live, &plan)?;
@@ -829,6 +846,7 @@ impl State {
             session.start();
         }
         self.active = Some(Active {
+            landing_ip,
             id: uuid::Uuid::new_v4(),
             ipv6,
             sample: startup::begin(plan.port),
@@ -846,17 +864,16 @@ impl State {
         plan: Plan,
         cfg: &Value,
         app: &AppHandle,
+        activation: Activation,
     ) -> Result<(), String> {
-        if unsafe_tls(cfg) && !plan.accept_insecure {
-            return Err(TLS.into());
-        }
+        activation.check_tls(&plan, cfg)?;
         if plan.system_proxy || plan.clear_proxy {
             system::preflight()?;
         }
         let previous = self
             .active
             .as_ref()
-            .map(|a| (a.plan.clone(), a.config.clone()));
+            .map(|a| (a.plan.clone(), a.config.clone(), a.landing_ip));
         if system::busy(&plan, previous.as_ref().map(|p| &p.0)) {
             return Err("端口被外部进程占用，请修改入口端口".into());
         }
@@ -864,19 +881,24 @@ impl State {
             return Err(BUSY.into());
         }
         self.stop_for(dir, Some(&plan))?;
-        let result = self.launch(dir, plan.clone(), cfg).and_then(|_| {
-            if exiting(app) {
-                return Err(BUSY.into());
-            }
-            storage::save(&dir.join(storage::PLAN), &plan)
-        });
+        let landing_ip = self.source.as_ref().and_then(|s| s.landing_ip(cfg));
+        let result = self
+            .launch(dir, plan.clone(), cfg, landing_ip)
+            .and_then(|_| {
+                if exiting(app) {
+                    return Err(BUSY.into());
+                }
+                storage::save(&dir.join(storage::PLAN), &plan)
+            });
         if let Err(e) = result {
             let rollback = previous
                 .as_ref()
-                .filter(|(old, _)| !exiting(app) && (!old.tun || crate::codex::busy(app)));
-            self.stop_for(dir, rollback.map(|(old, _)| old))?;
-            if let Some((old, old_cfg)) = previous.filter(|(old, _)| !exiting(app) && !old.tun) {
-                let restored = self.launch(dir, old, &old_cfg).is_ok();
+                .filter(|(old, _, _)| !exiting(app) && (!old.tun || crate::codex::busy(app)));
+            self.stop_for(dir, rollback.map(|(old, _, _)| old))?;
+            if let Some((old, old_cfg, ip)) =
+                previous.filter(|(old, _, _)| !exiting(app) && !old.tun)
+            {
+                let restored = self.launch(dir, old, &old_cfg, ip).is_ok();
                 if !restored {
                     system::restore(dir)?;
                 }
@@ -900,6 +922,7 @@ impl State {
     fn edit_live(&mut self, dir: &Path, action: &str, edit: Plan) -> Result<String, String> {
         let source = self.source.as_ref().ok_or(NO_SOURCE)?;
         let merge = |plan: &mut Plan| match action {
+            "ispBypass" => plan.isp_bypass = edit.isp_bypass,
             "node" | "isp" => {
                 if action == "node" {
                     plan.node.clone_from(&edit.node)
@@ -922,15 +945,34 @@ impl State {
         };
         let mut saved = self.plan.clone();
         merge(&mut saved);
+        if action == "ispBypass" {
+            // Use only the loaded selectors. A pending subscription or landing
+            // change must not prevent emergency switching or alter the return path.
+            let persist = || storage::save(&dir.join(storage::PLAN), &saved);
+            if let Some(active) = &mut self.active {
+                let mut applied = active.plan.clone();
+                merge(&mut applied);
+                let cfg = json!({"outbounds":[isp_selector(saved.isp_bypass)]});
+                active.update(dir, applied, &cfg, action, persist)?;
+            } else {
+                persist()?;
+            }
+            self.plan = saved;
+            return Ok(match (self.plan.isp_bypass, self.active.is_some()) {
+                (true, true) => "ISP 已熔断，原走 ISP 的网站和应用已切到 Proxy。",
+                (false, true) => "已取消熔断，恢复原 ISP 分流。",
+                (true, false) => "已保存熔断设置，启动后原 ISP 流量将走 Proxy。",
+                (false, false) => "已取消熔断，启动后沿用原 ISP 分流。",
+            }
+            .into());
+        }
         system::normalize(&mut saved)?;
         let persist = || storage::save(&dir.join(storage::PLAN), &saved);
         // The running core already validated the pool. Avoid launching even
         // a separate check process on the common node-switch path.
         if matches!(action, "node" | "isp") {
             let cfg = json!({"outbounds": Pool::new(source)?.compile(&saved)?});
-            if unsafe_tls(&cfg) && !saved.accept_insecure {
-                return Err(TLS.into());
-            }
+            Activation::Explicit.check_tls(&saved, &cfg)?;
             let active = self.active.as_mut().ok_or("代理已停止，请刷新状态")?;
             let mut applied = active.plan.clone();
             merge(&mut applied);
@@ -989,7 +1031,7 @@ impl State {
         }
         let cfg = compile(self.source.as_ref().ok_or(NO_SOURCE)?, &plan)?;
         fallback::check(&storage::exe(dir), &cfg, &plan)?;
-        self.activate(dir, plan, &cfg, app)?;
+        self.activate(dir, plan, &cfg, app, Activation::AutoConnect)?;
         self.notice.clear();
         Ok(())
     }
@@ -1002,7 +1044,10 @@ pub fn handle(
     group: Option<Value>,
 ) -> Result<Value, String> {
     let controller = app.state::<Controller>();
-    let mut state = if matches!(action, "view" | "status" | "summary") {
+    let mut state = if matches!(
+        action,
+        "view" | "status" | "summary" | "subscriptions" | "landingList" | "testLines"
+    ) {
         controller.0.lock().map_err(|_| BUSY)?
     } else {
         controller.0.try_lock().map_err(|_| BUSY)?
@@ -1023,7 +1068,10 @@ pub fn handle(
             "startupError":state.startup_error,"google":state.active.as_ref().and_then(|a|a.sample.get())}),
         );
     }
-    if !matches!(action, "view" | "status" | "folder" | "subscriptions") && crate::codex::busy(app)
+    if !matches!(
+        action,
+        "view" | "status" | "folder" | "subscriptions" | "landingList"
+    ) && crate::codex::busy(app)
     {
         return Err("Codex 正在检查或切换网络，请稍后操作".into());
     }
@@ -1041,6 +1089,57 @@ pub fn handle(
     }
     let mut notice = String::new();
     match action {
+        "landingList" => {
+            return Ok(state
+                .source
+                .as_ref()
+                .ok_or(NO_SOURCE)?
+                .landing_list(state.active.as_ref().map(|a| (&a.config, a.landing_ip))));
+        }
+        "saveLanding" | "useLanding" | "deleteLanding" => {
+            let (mut source, _) = storage::load(&dir)?;
+            let active = state.active.as_ref().map(|a| &a.config);
+            source.change_landing(action, group.ok_or("缺少 ISP 地址信息")?, active)?;
+            let cfg = compile(&source, &state.plan)?;
+            runtime::check(&storage::exe(&dir), &cfg)?;
+            let missing = if let Some(running) = active {
+                Pool::new(&source)?.missing(running)
+            } else {
+                Value::Null
+            };
+            storage::save(&dir.join(storage::PROFILE), &source)?;
+            state.source = Some(source);
+            state.missing = missing;
+            state.notice.clear();
+            notice =
+                if state.active.is_some() && unavailable(&state.missing, "isp", &state.plan.isp) {
+                    "已保存。点击下方「应用并重启」使新 ISP 地址生效，当前连接保持不变。"
+                } else if action == "useLanding" {
+                    "已选定 ISP 地址。"
+                } else if action == "deleteLanding" {
+                    "已删除 ISP 地址。"
+                } else {
+                    "已保存 ISP 地址。"
+                }
+                .into();
+        }
+        "testLines" => {
+            #[derive(serde::Deserialize)]
+            struct Selection {
+                landing: Option<String>,
+                ids: Vec<String>,
+            }
+            let selection: Selection = serde_json::from_value(group.ok_or("请选择测试线路")?)
+                .map_err(|_| "测试参数无效")?;
+            let (out, targets) = state
+                .source
+                .as_ref()
+                .ok_or(NO_SOURCE)?
+                .probe_paths(&selection.ids, selection.landing.as_deref())?;
+            drop(state);
+            let results = runtime::probe_lines(&storage::exe(&dir), out, &targets, startup::https)?;
+            return Ok(json!(results));
+        }
         "view" | "status" => {}
         "enableStartup" | "disableStartup" => {
             let enable = action == "enableStartup";
@@ -1052,7 +1151,7 @@ pub fn handle(
                 state.starting = false
             }
             notice = if enable {
-                "已开启自动连接，下次打开 NetDock 时使用最后保存的节点和规则分流。"
+                "已开启自动连接，下次打开 NetDock 时沿用已保存的方案。线路跳过证书验证时仅提示，不阻止自动连接。"
             } else {
                 "已关闭启动时自动连接，当前连接不受影响。"
             }
@@ -1173,11 +1272,14 @@ pub fn handle(
             }
             state.notice.clear();
         }
-        "domains" | "baseRules" | "apps" | "node" | "isp" | "routeMode" | "ipv6Mode" => {
+        "domains" | "baseRules" | "apps" | "node" | "isp" | "ispBypass" | "routeMode"
+        | "ipv6Mode" => {
             notice = state.edit_live(&dir, action, plan.ok_or("缺少规则")?)?;
         }
         "check" | "save" | "start" | "apply" => {
             let mut plan = plan.ok_or("缺少代理方案")?;
+            // A stale settings draft cannot cancel the independent switch.
+            plan.isp_bypass = state.plan.isp_bypass;
             system::normalize(&mut plan)?;
             if action != "check"
                 && state.plan.codex_api
@@ -1206,9 +1308,7 @@ pub fn handle(
                 "start" | "apply" => {
                     let restart = state.needs_restart(&plan);
                     if state.active.is_some() && !restart {
-                        if unsafe_tls(&cfg) && !plan.accept_insecure {
-                            return Err(TLS.into());
-                        }
+                        Activation::Explicit.check_tls(&plan, &cfg)?;
                         let active = state.active.as_mut().unwrap();
                         active.update(&dir, plan.clone(), &cfg, "apply", || {
                             storage::save(&dir.join(storage::PLAN), &plan)
@@ -1224,7 +1324,7 @@ pub fn handle(
                         {
                             return Err("请先切回公司 API，避免在订阅会话运行时重启代理".into());
                         }
-                        state.activate(&dir, plan, &cfg, app)?;
+                        state.activate(&dir, plan, &cfg, app, Activation::Explicit)?;
                     }
                     state.notice.clear();
                 }
@@ -1234,7 +1334,7 @@ pub fn handle(
         "test" => {
             let active = state.active.as_mut().ok_or("请先启动托管代理")?;
             active.sample = startup::begin(active.plan.port);
-            notice = probe(&active.plan, &active.config);
+            notice = probe(&active.plan, active.landing_ip);
             state.reconcile(&dir);
         }
         "stop" => state.stop(&dir)?,
@@ -1354,10 +1454,174 @@ pub fn shutdown(app: &AppHandle) -> Result<(), &'static str> {
 mod tests {
     use super::*;
     #[test]
+    fn isp_bypass_roundtrip_preserves_saved_rules_and_ignores_drafts() {
+        let dir = std::env::temp_dir().join(format!("netdock-isp-{}", uuid::Uuid::new_v4()));
+        let mut legacy = json!(Plan::default());
+        legacy.as_object_mut().unwrap().remove("ispBypass");
+        let mut original: Plan = serde_json::from_value(legacy).unwrap();
+        assert!(!original.isp_bypass);
+        original.isp = "two".into();
+        original.domains.push(super::super::DomainRule {
+            kind: "suffix".into(),
+            suffix: "site.invalid".into(),
+            target: "isp".into(),
+            enabled: true,
+        });
+        set_codex_mode(&mut original, true);
+        let mut state = State {
+            plan: original.clone(),
+            source: Some(import::tests::profile()),
+            ..Default::default()
+        };
+        for enabled in [true, false] {
+            let edit = Plan {
+                isp_bypass: enabled,
+                ..Default::default()
+            };
+            state.edit_live(&dir, "ispBypass", edit).unwrap();
+            let saved: Plan = storage::read(&dir.join(storage::PLAN)).unwrap();
+            let mut expected = original.clone();
+            expected.isp_bypass = enabled;
+            assert!(saved == expected && state.plan == expected);
+        }
+        fs::remove_file(dir.join(storage::PLAN)).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "in-memory local profile with an alternative documentation IP, check only"]
+    fn local_landing_selection() -> Result<(), String> {
+        let dir = PathBuf::from(std::env::var_os("NETDOCK_CHECK_DIR").ok_or("missing data root")?);
+        let (mut source, plan) = storage::load(&dir)?;
+        let active = compile(&source, &plan)?;
+        let primary = source.catalog["landings"][0]["id"].clone();
+        source.change_landing(
+            "saveLanding",
+            json!({"id":"","server":"192.0.2.21",
+            "name":"Fixture","port":1080,"username":"","password":"","clearAuth":false}),
+            Some(&active),
+        )?;
+        assert!(!unavailable(
+            &Pool::new(&source)?.missing(&active),
+            "isp",
+            &plan.isp
+        ));
+        let alt = source.landing_list(Some((&active, source.landing_ip(&active))))["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["server"] == "192.0.2.21")
+            .unwrap()["id"]
+            .clone();
+        source.change_landing("useLanding", json!({"id":alt}), Some(&active))?;
+        let check = compile(&source, &plan)?;
+        runtime::check(&storage::exe(&dir), &check)?;
+        let pool = Pool::new(&source)?;
+        assert!(unavailable(&pool.missing(&active), "isp", &plan.isp));
+        assert!(!unavailable(&pool.missing(&check), "isp", &plan.isp));
+        let paths: Vec<_> = check["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["type"] == "socks")
+            .collect();
+        assert_eq!(paths.len(), source.catalog["isp"].as_array().unwrap().len());
+        assert!(paths
+            .iter()
+            .all(|o| o["server"] == "192.0.2.21" && o["detour"].is_string()));
+        source.change_landing("useLanding", json!({"id":primary}), Some(&active))?;
+        assert!(!unavailable(
+            &Pool::new(&source)?.missing(&active),
+            "isp",
+            &plan.isp
+        ));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "check pinned gateway exits using isolated loopback listeners only"]
+    fn local_gateway_exits() -> Result<(), String> {
+        use std::net::TcpListener;
+        let dir = PathBuf::from(std::env::var_os("NETDOCK_CHECK_DIR").ok_or("missing data root")?);
+        let exe = storage::exe(&dir);
+        let (mut source, saved) = storage::load(&dir)?;
+        let entries = source.landing_list(None);
+        let mut count = 0;
+        for entry in entries["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["expectedIp"].is_string())
+        {
+            source.change_landing("useLanding", json!({"id":entry["id"]}), None)?;
+            let mut plan = saved.clone();
+            plan.isp_bypass = false;
+            runtime::check(&exe, &compile(&source, &plan)?)?;
+            plan.tun = false;
+            plan.codex_api = false;
+            plan.codex_isp = false;
+            plan.system_proxy = false;
+            plan.clear_proxy = false;
+            let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
+            let (a, b) = (bind(), bind());
+            plan.port = a.local_addr().unwrap().port();
+            plan.isp_port = b.local_addr().unwrap().port();
+            let cfg = compile(&source, &plan)?;
+            let ip = source.landing_ip(&cfg).ok_or("missing pin")?;
+            assert_eq!(entry["expectedIp"], ip.to_string());
+            drop((a, b));
+            let mut running = runtime::start(&exe, &cfg, false, [plan.port, plan.isp_port])?;
+            thread::sleep(Duration::from_secs(4));
+            let ms = startup::https(plan.isp_port);
+            let matched = system::trace(plan.isp_port) == Some((ip, true));
+            running.stop()?;
+            println!(
+                "gateway port={} https_ms={ms:?} pinned_jp={matched}",
+                entry["port"]
+            );
+            assert!(matched && ms.is_some());
+            count += 1;
+        }
+        assert!(count > 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "isolated Google 204 through local proxy nodes and fixed ISP, no live changes"]
+    fn local_line_probes() -> Result<(), String> {
+        let dir = PathBuf::from(std::env::var_os("NETDOCK_CHECK_DIR").ok_or("missing data root")?);
+        let (source, plan) = storage::load(&dir)?;
+        let id = source.catalog["isp"][0]["id"].as_str().unwrap().to_owned();
+        let primary = source.catalog["landings"][0]["id"].as_str().unwrap();
+        let sample = |ids: &[String], landing| {
+            let (out, targets) = source.probe_paths(ids, landing)?;
+            runtime::probe_lines(&storage::exe(&dir), out, &targets, startup::https)
+        };
+        let proxy = if plan.node.is_empty() {
+            source.catalog["defaultNode"].as_str().unwrap().to_owned()
+        } else {
+            plan.node
+        };
+        let mut ids = vec![proxy];
+        if ids[0] != id {
+            ids.push(id.clone());
+        }
+        let normal = sample(&ids, None)?;
+        let fixed = sample(&[id], Some(primary))?;
+        let auto = sample(&[String::new()], Some(primary))?;
+        println!("HTTPS ms: proxy={normal:?} ISP={fixed:?} auto={auto:?}");
+        assert_eq!(normal.len(), ids.len());
+        assert_eq!(fixed.len(), 1);
+        assert_eq!(auto.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "local saved node and real Google probe on isolated ports, no Windows proxy or TUN changes"]
     fn startup_google_isolated() -> Result<(), String> {
         let dir = PathBuf::from(std::env::var_os("NETDOCK_CHECK_DIR").ok_or("missing data root")?);
-        let (source, saved) = storage::load(&dir)?;
+        let (source, mut saved) = storage::load(&dir)?;
+        saved.accept_insecure = false;
         let settings = startup::Preference { auto_connect: true };
         let mut plan = settings.plan(&saved).unwrap();
         assert_eq!(plan.system_proxy, saved.system_proxy);
@@ -1373,14 +1637,12 @@ mod tests {
         plan.system_proxy = false;
         plan.clear_proxy = false;
         let cfg = compile(&source, &plan)?;
-        if unsafe_tls(&cfg) && !plan.accept_insecure {
-            return Err("unconfirmed TLS policy".into());
-        }
+        Activation::AutoConnect.check_tls(&plan, &cfg)?;
         let exe = storage::exe(&dir);
         runtime::check(&exe, &cfg)?;
         drop((a, b));
         let mut state = State::default();
-        state.launch(&dir, plan, &cfg)?;
+        state.launch(&dir, plan, &cfg, source.landing_ip(&cfg))?;
         let mut active = state.active.take().unwrap();
         for _ in 0..150 {
             if active.sample.get().is_some() {
@@ -1737,9 +1999,11 @@ mod tests {
                 {"type":"mixed","tag":"app-tun","listen":"127.0.0.1","listen_port":ports[1]}
             ],
             "outbounds":[
-                {"type":"http","tag":"isp","server":"127.0.0.1","server_port":port(&isp)},
+                {"type":"http","tag":ISP_CHAIN,"server":"127.0.0.1","server_port":port(&isp)},
+                isp_selector(false),
                 {"type":"http","tag":"direct","server":"127.0.0.1","server_port":port(&other)},
-                {"type":"http","tag":"proxy","server":"127.0.0.1","server_port":port(&proxy)}
+                {"type":"http","tag":"test-node","server":"127.0.0.1","server_port":port(&proxy)},
+                {"type":"selector","tag":"proxy","outbounds":["test-node"],"default":"test-node"}
             ],
             "dns":{"servers":[{"tag":"remote","type":"https","server":"127.0.0.1","detour":"proxy"},
                 {"tag":"local","type":"https","server":"127.0.0.1"}],"rules":[]},
@@ -2096,6 +2360,49 @@ mod tests {
             );
         }
         check(0, "office.example.invalid", false, &office);
+        if subscription && (desktop || role == "browser") {
+            let temp =
+                std::env::temp_dir().join(format!("netdock-bypass-{}", uuid::Uuid::new_v4()));
+            let mut state = State {
+                source: Some(import::tests::profile()),
+                active: Some(Active {
+                    landing_ip: None,
+                    id: uuid::Uuid::new_v4(),
+                    sample: Default::default(),
+                    running: core,
+                    rules: session,
+                    ipv6: None,
+                    plan: Plan::default(),
+                    config: original.clone(),
+                }),
+                ..Default::default()
+            };
+            let on = Plan {
+                isp_bypass: true,
+                ..Default::default()
+            };
+            // A failed save must also undo the live selector change.
+            fs::write(&temp, b"not a directory").unwrap();
+            assert!(state.edit_live(&temp, "ispBypass", on.clone()).is_err());
+            fs::remove_file(&temp).unwrap();
+            check(ports[1], "chatgpt.com", true, &isp);
+            state.edit_live(&temp, "ispBypass", on)?;
+            check(ports[1], "chatgpt.com", true, &proxy);
+            check(
+                0,
+                "www.example.cn",
+                false,
+                if desktop { &proxy } else { &other },
+            );
+            check(0, "office.example.invalid", false, &office);
+            state.edit_live(&temp, "ispBypass", Plan::default())?;
+            check(ports[1], "chatgpt.com", true, &isp);
+            let active = state.active.as_mut().unwrap();
+            assert!(active.config == original && !active.plan.isp_bypass);
+            fs::remove_file(temp.join(storage::PLAN)).unwrap();
+            fs::remove_dir(temp).unwrap();
+            return active.running.stop();
+        }
         core.stop()
     }
 
@@ -2159,6 +2466,7 @@ mod tests {
         runtime::check(&exe, &cfg)?;
         drop((a, b));
         let mut active = Active {
+            landing_ip: source.landing_ip(&cfg),
             id: uuid::Uuid::new_v4(),
             ipv6: None,
             sample: Default::default(),
@@ -2204,6 +2512,28 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn auto_connect_resumes_unconfirmed_isp_pool_without_granting_manual_consent() {
+        let cfg = json!({"outbounds":[
+            {"tag":"proxy","type":"selector","default":"verified"},
+            {"tag":"verified","tls":{"insecure":false}},
+            {"tag":"isp","type":"selector","default":"auto"},
+            {"tag":"auto","type":"urltest","outbounds":["verified","path"]},
+            {"tag":"path","detour":"hop"},
+            {"tag":"hop","tls":{"insecure":true}}
+        ]});
+        let prefs = startup::Preference { auto_connect: true };
+        let mut plan = prefs.plan(&Plan::default()).unwrap();
+        Activation::AutoConnect.check_tls(&plan, &cfg).unwrap();
+        assert!(!plan.accept_insecure);
+        assert_eq!(
+            Activation::Explicit.check_tls(&plan, &cfg).unwrap_err(),
+            TLS
+        );
+        plan.accept_insecure = true;
+        Activation::Explicit.check_tls(&plan, &cfg).unwrap();
+    }
+
     #[test]
     fn policy_defaults_do_not_change_windows() {
         let p = Plan::default();
@@ -2360,7 +2690,7 @@ mod tests {
         runtime::check(&exe, &tun)?;
         println!("TUN config OK");
         let mut running = runtime::start(&exe, &config, false, [plan.port, plan.isp_port])?;
-        let outcome = probe(&plan, &config);
+        let outcome = probe(&plan, loaded.landing_ip(&config));
         println!("{outcome}");
         if std::env::var_os("NETDOCK_COMPARE_EGRESS").is_some() {
             use crate::singbox::system::egress;

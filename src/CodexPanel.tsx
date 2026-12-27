@@ -151,10 +151,11 @@ export function CodexPanel({ record, openProxy }: Props) {
       </div>}
     {view && !view.readOnly && !busy && mode !== 'unknown' && <div className="cx-guidance">
       {view.running && <p className="cx-caution">切换或重新核验会请求关闭并重启 Codex 桌面端。请先保存工作、等待运行中的任务结束。</p>}
-      {unverified && <p className="cx-caution">订阅配置或出口尚未核验，请先重新核验再使用订阅。</p>}
-      <p>{subscribed ? '切回后公司 API 走 VPN，Codex 其余公网请求走普通 Proxy。下次使用订阅可能需要重新登录。' :
+      {view.ispBypass ? <p className="cx-caution">ISP 已熔断，固定入口和原 ISP 流量改走 Proxy。核验或切换订阅前，请在 sing-box「订阅」取消熔断。</p>
+        : unverified && <p className="cx-caution">订阅配置或出口尚未核验，请先重新核验再使用订阅。</p>}
+      <p>{subscribed ? '切回时只检查公司 VPN 和 TLS，无需固定 ISP 或普通代理能出网。切回后 Codex 其余公网请求走普通 Proxy。下次使用订阅可能需要重新登录。' :
         '切换会备份公司配置并启用应用 TUN，可能重启 sing-box 并弹出 Windows 授权。需要登录时，请在专用浏览器中完成验证。'}</p>
-      <p>网页版 ChatGPT 始终优先走固定 ISP。网络策略对整个 Codex 生效，旧对话仍沿用原服务商，请在切换后使用新对话。</p>
+      <p>{!view.ispBypass && '网页版 ChatGPT 优先走固定 ISP。'}网络策略对整个 Codex 生效，旧对话仍沿用原服务商，请在切换后使用新对话。</p>
       {mode === 'api' && <button className="link" disabled={disabled} onClick={() => run('api')}>
         <RefreshCw size={14} aria-hidden/>重新核验公司 API 并同步网络
       </button>}
@@ -175,9 +176,9 @@ export function CodexPanel({ record, openProxy }: Props) {
     </div>
     {view && !stale && <>
       <CheckRow icon={Building2} name="公司 API" detail="公司网络与 TLS 连接" result={view.company}/>
-      <CheckRow icon={Globe2} name="日本静态 ISP" detail="网页版 ChatGPT 和订阅使用的固定入口" result={view.isp}/>
+      <CheckRow icon={Globe2} name="日本静态 ISP" detail={view.ispBypass ? '已熔断，固定入口走 Proxy' : '网页版 ChatGPT 和订阅使用的固定入口'} result={view.isp}/>
       {mode === 'api' && <CheckRow icon={Globe2} name="普通 Proxy" detail="公司模式下 Codex 的公网出口" result={view.proxy}/>}
-      <CheckRow icon={Waypoints} name="Codex 应用分流" detail={subscribed ? '桌面端、Skydive 和内置运行时走固定 ISP' : '公司网关走 VPN，公网走普通 Proxy'}
+      <CheckRow icon={Waypoints} name="Codex 应用分流" detail={subscribed ? (view.ispBypass ? 'ISP 熔断中，订阅出口改走 Proxy' : '桌面端、Skydive 和内置运行时走固定 ISP') : '公司网关走 VPN，公网走普通 Proxy'}
         result={view.network} pass="已加载" fail="未加载"/>
       {mode !== 'unknown' && <CheckRow icon={FileCog} name="命令行代理" detail={subscribed ? '支持代理环境变量的工具使用固定入口' : '工具使用普通代理，绕过公司 API 网关'}
         result={view.tools} pass="配置匹配" fail="待核对"/>}
@@ -197,7 +198,8 @@ export function CodexPanel({ record, openProxy }: Props) {
           <div><dt>Codex CLI</dt><dd>{view.cli ? '已检测到' : '未检测到'}</dd></div>
           <div><dt>专用登录浏览器</dt><dd>{view.browser ? '可用' : '未检测到'}</dd></div>
         </dl>
-        <p>切换到订阅时，NetDock 从 config.toml 移除公司 API 专用设置。公司配置备份保存在 Codex 配置目录的 netdock/api.toml，可能含密钥，请勿外传。</p>
+        <p>切换或重新核验订阅时，NetDock 将上下文窗口设为 872,000 个 token。切回公司 API 时，恢复原有窗口和自动压缩设置。</p>
+        <p>公司配置备份保存在 Codex 配置目录的 netdock/api.toml，可能含密钥，请勿外传。</p>
         <p>若命令行代理待核对，请在代理运行后重新核验当前模式。预检无法确认每个请求，忽略代理的外部程序和隧道退出后的流量可能直连。</p>
       </details>
     </>}

@@ -28,6 +28,16 @@ struct Progress {
     revision: Option<String>,
     route: Option<singbox::CodexRoute>,
 }
+impl Progress {
+    fn target_reachable(&self, subscription: bool) -> bool {
+        if subscription {
+            self.isp == Some(true)
+        } else {
+            // The company gateway uses the VPN. Public proxy probes are diagnostic only.
+            self.company == Some(true)
+        }
+    }
+}
 #[derive(Default)]
 pub struct Controller {
     busy: AtomicBool,
@@ -97,24 +107,17 @@ fn view(app: &AppHandle, c: &Controller) -> Value {
     let same = info
         .as_ref()
         .is_some_and(|i| p.revision.as_ref() == Some(&i.revision));
-    let verified = !busy
-        && same
-        && tools
-        && p.route == current
-        && if subscribed {
-            p.isp == Some(true)
-        } else {
-            p.company == Some(true) && p.proxy == Some(true)
-        };
+    let verified = !busy && same && tools && p.route == current && p.target_reachable(subscribed);
     json!({"mode":mode,"backup":info.is_some_and(|i|i.backup),"running":desktop::running(),
         "busy":busy,"phase":p.phase,"error":p.error,"notice":p.notice,
         "verified":verified,"readOnly":ro,"cli":desktop::find().is_some(),"browser":browser::find().is_some(),
+        "ispBypass":current.is_some_and(|r|r.isp_bypass),
         "network":network,"tools":tools,"proxy":if current==p.route{p.proxy}else{None},"company":p.company,"isp":if current==p.route{p.isp}else{None},"cancellable":busy&&p.cancellable})
 }
 
 fn verify_isp(app: &AppHandle, c: &Controller, route: singbox::CodexRoute) -> Result<(), String> {
     let result = route.verify().and_then(|_| {
-        if route.protected && !desktop::test_tun(route.ip, true) {
+        if route.protected && !desktop::test_isp_tun(route.ip) {
             return Err("TUN 实际出口未通过日本静态 IP 验证，已中止操作".into());
         }
         if singbox::codex_route(app) == Some(route) {
@@ -126,24 +129,6 @@ fn verify_isp(app: &AppHandle, c: &Controller, route: singbox::CodexRoute) -> Re
     c.edit(|p| {
         p.route = Some(route);
         p.isp = Some(result.is_ok())
-    });
-    proceed(app)?;
-    result
-}
-
-fn verify_proxy(app: &AppHandle, c: &Controller, route: singbox::CodexRoute) -> Result<(), String> {
-    let result = route.verify_normal().and_then(|ip| {
-        if route.api && !desktop::test_tun(ip, false) {
-            return Err("TUN 实际出口与普通代理不一致或无法确认，请检查线路".into());
-        }
-        if singbox::codex_route(app) != Some(route) {
-            return Err(LOST.into());
-        }
-        Ok(())
-    });
-    c.edit(|p| {
-        p.route = Some(route);
-        p.proxy = Some(result.is_ok());
     });
     proceed(app)?;
     result
@@ -235,12 +220,22 @@ fn switch(app: &AppHandle, c: &Controller, action: &str) -> Result<(), String> {
             if current.mode == "api" {
                 c.phase("核对运行中的普通代理");
                 let route = singbox::codex_route(app).ok_or("请先启动受管 sing-box")?;
-                verify_proxy(app, c, route)?;
+                let proxy = route.normal_reachable();
+                c.edit(|p| {
+                    p.route = Some(route);
+                    p.proxy = Some(proxy);
+                });
+                proceed(app)?;
+                if singbox::codex_route(app) != Some(route) {
+                    return Err(LOST.into());
+                }
                 c.phase("核对网页版 ChatGPT 的固定 ISP 入口");
                 verify_isp(app, c, route)?;
                 c.edit(|p| {
                     p.notice = if !ok {
-                        "普通代理可达，公司 VPN 或 TLS 尚未通过。"
+                        "公司 VPN 或 TLS 尚未通过。"
+                    } else if !proxy {
+                        "公司 API 可达，普通代理探测未通过，不影响切回公司 API。"
                     } else if !route.api || current.tool_port != Some(route.normal_port) {
                         "公司 API 与普通代理可达。请重新核验公司 API 以同步应用和命令行分流。"
                     } else {
@@ -273,12 +268,7 @@ fn switch(app: &AppHandle, c: &Controller, action: &str) -> Result<(), String> {
         }
         let revision = restart_switch(app, c, &dir, &current, false, |route| {
             proceed(app)?;
-            c.phase("核对普通代理和 TUN 出口");
-            if verify_proxy(app, c, route).is_err() {
-                proceed(app)?;
-                thread::sleep(Duration::from_secs(2));
-                verify_proxy(app, c, route)?;
-            }
+            c.edit(|p| p.route = Some(route));
             c.phase("恢复公司 API 配置并复核 VPN 选路");
             transaction(
                 &dir,
@@ -299,6 +289,10 @@ fn switch(app: &AppHandle, c: &Controller, action: &str) -> Result<(), String> {
         })?;
         c.edit(|p| p.revision = Some(revision));
     } else {
+        // Check before asking the desktop to close. Proxy is not a verified ISP.
+        if app.state::<singbox::Controller>().isp_bypassed(app)? {
+            return Err("请先在 sing-box「订阅」取消 ISP 熔断，再核验或切换订阅。".into());
+        }
         let cli = desktop::find().ok_or("未找到已安装 Codex 桌面包内的官方 CLI")?;
         let revision = restart_switch(app, c, &dir, &current, true, |route| {
             proceed(app)?;
@@ -434,6 +428,23 @@ pub fn shutdown(app: &AppHandle) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn api_reachability_is_independent_of_public_probes() {
+        let mut p = Progress {
+            company: Some(true),
+            ..Progress::default()
+        };
+        assert!(p.target_reachable(false));
+        p.proxy = Some(false);
+        p.isp = Some(false);
+        assert!(p.target_reachable(false));
+        assert!(!p.target_reachable(true));
+        p.company = Some(false);
+        p.isp = Some(true);
+        assert!(!p.target_reachable(false));
+        assert!(p.target_reachable(true));
+    }
+
     #[test]
     fn config_and_login_transaction_preserves_api_on_cancel_and_return() {
         let dir = std::env::temp_dir().join(format!("netdock-switch-{}", uuid::Uuid::new_v4()));

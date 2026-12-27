@@ -14,6 +14,8 @@ pub enum Ipv6Mode {
 pub struct Plan {
     pub node: String,
     pub isp: String,
+    #[serde(default)]
+    pub isp_bypass: bool,
     pub port: u16,
     pub isp_port: u16,
     pub tun: bool,
@@ -44,6 +46,7 @@ impl Default for Plan {
         Self {
             node: String::new(),
             isp: String::new(),
+            isp_bypass: false,
             port: 10808,
             isp_port: 10809,
             tun: false,

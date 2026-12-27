@@ -28,6 +28,10 @@
 .sb-head b::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: #a4b3c9 }
 .sb-head b.sb-live::before { background: #07ae7c }
 .sb .sb-live { color: #057953 }
+.sb-isp-bypass { margin-bottom:16px; padding:11px 14px; border-radius:9px; color:#38567c; background:#f1f6fd }
+.sb-isp-bypass.enabled { color:#92480f; background:#fff5e5 }
+.sb-isp-bypass .grow { flex:1 1 230px }
+.sb-isp-bypass small { display:block; color:inherit; margin-top:2px }
 .sb .sb-stop { color: #ae2535; border-color: #f2c8cf }
 .sb .sb-stop:hover { background: #fff5f6; color: #9a1829 }
 .sb-active { justify-content: space-between; padding: 10px 12px; color: #586b83; font-size: 12px; background: #f4f7fc; border-radius: 9px }
@@ -70,12 +74,14 @@
   .sb-policy-row { grid-template-columns:1fr 1.4fr 1.5fr 14px; padding-inline:9px; gap:5px }
 }
 .sb-lanes, .sb-ports { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 13px }
-.sb-lanes button { display: grid; min-width: 0; border: 1px solid #e1e7f1; border-radius: 10px; padding: 8px 12px; gap: 2px; text-align: left }
+.sb-lane { display:grid; grid-template-columns:minmax(0,1fr) auto; min-width:0; align-items:center; border:1px solid #e1e7f1; border-radius:10px; padding-right:8px }
+.sb-lane:has([aria-pressed=true]) { background:#f0f5ff; border-color:#a8c4fc }
+.sb-lane > button:first-child { display:grid; min-width:0; padding:8px 12px; gap:2px; text-align:left }
 .sb-lanes button span { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px }
 .sb-lanes button span svg:last-child { margin-left: auto }
 .sb-lanes button b { display: block; min-width: 0; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; font-size: 14px }
 .sb-lanes button:hover { background: #f7f9fc }
-.sb-lanes button[aria-pressed=true] { background: #f0f5ff; border-color: #a8c4fc }
+.sb-lanes button[aria-pressed=true] { background: transparent }
 .sb-lanes button[aria-pressed=true] span { color: #285ecd }
 .sb-tools { margin-bottom: 8px }
 .sb-search { display: flex; align-items: center; gap: 7px; min-width: 125px; flex: 1; padding-inline: 10px; border: 1px solid #d7e0ee; border-radius: 8px; color: var(--muted) }
@@ -140,7 +146,20 @@
 .sb-list { max-height: clamp(210px,100vh - 610px,475px); scroll-padding-top:32px }
 .sb-node { width:100%; display:grid; grid-template-columns:28px minmax(0,1.8fr) minmax(60px,.6fr) minmax(72px,1fr) 65px; text-align:left; align-items:center; gap:8px; padding:8px 12px; border-radius:0; min-height:36px }
 .sb-colhead { position:sticky; top:0; background:#f4f7fb; color:#52647c; font-size:12px; font-weight:500; min-height:32px; padding-block:6px }
-.sb-node + .sb-node { border-top:1px solid #eef2f7 }
+.sb-node-row { display:grid; grid-template-columns:minmax(0,1fr) 84px; align-items:center; padding-right:6px }
+.sb-node-row + .sb-node-row { border-top:1px solid #eef2f7 }
+.sb-node-row:has([aria-pressed=true]) { background:#eaf2ff }
+.sb-colhead .sb-node { padding-block:0; min-height:0 }
+.sb-colhead > span:last-child { text-align:center }
+.sb-test-bar { display:flex; justify-content:space-between; gap:6px; flex-wrap:wrap; min-height:30px; align-items:center; margin:3px 0 }
+.sb-test-bar b { color:#087652 }
+.sb-test-bar [role=alert] { color:#b03a32 }
+.sb .sb-test-line { display:flex; align-items:center; justify-content:center; gap:4px; justify-self:center; padding:4px 6px; border-radius:6px; font-size:12px; font-weight:500; font-variant-numeric:tabular-nums; white-space:nowrap; color:#255dcc; background:#eef4ff; min-width:64px }
+.sb .sb-test-line[data-state=ok] { background:#e6f7ee; color:#08734b }
+.sb .sb-test-line[data-state=fail] { background:#fff0ee; color:#b3352e }
+.sb .sb-test-line:enabled:hover { box-shadow:inset 0 0 0 1px currentColor }
+.sb .sb-test-line:disabled { opacity:.78 }
+.sb-lane .sb-test-line { background:white; border:1px solid #dbe5f7 }
 .sb-node b, .sb-node small { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:450 }
 .sb-node b { color:#263957 }
 button.sb-node:hover { background:#f5f9ff }
@@ -170,7 +189,10 @@ button.sb-node[aria-pressed=true] { background:#eaf2ff; color:#255dd2; box-shado
   .sb-modes button { align-self:end; padding-bottom:6px }
   .sb-tabs { gap:13px }
   .sb-tabs button { font-size:13px }
-  .sb-node { padding-inline:8px; gap:4px }
+  .sb-node { padding-inline:8px; gap:4px; grid-template-columns:22px minmax(0,1fr) 60px 62px }
+  .sb-node > :nth-child(4) { display:none }
+  .sb-lane { grid-template-columns:minmax(0,1fr); padding:0 0 6px }
+  .sb-lane .sb-test-line { justify-self:start; margin-left:10px }
 }
 @media (max-height: 780px) {
   .box-center .product { padding-block:12px }

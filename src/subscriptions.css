@@ -18,6 +18,16 @@
 .sub-dialog .sub-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--blue) }
 .sub-dialog .sb-row { padding-top: 16px; border-top: 1px solid var(--line) }
 .sub-dialog .sb-row .link { margin-right: auto }
+.isp-panel { border-top:1px solid var(--line); margin-top:20px; padding-top:16px }
+.isp-entries { border:1px solid var(--line); border-radius:9px; overflow:hidden }
+.isp-entry { display:grid; align-items:center; grid-template-columns:minmax(0,1fr) 86px 34px 62px; padding:9px 12px; gap:10px }
+.isp-entry + .isp-entry { border-top:1px solid var(--line) }
+.isp-entry > :last-child { justify-self:end }
+.isp-entry:has(.sub-enabled) { background:#f6f9ff }
+.isp-entry small { display:block; font-variant-numeric:tabular-nums }
+.isp-address { display:grid; grid-template-columns:minmax(0,1fr) 115px; gap:14px }
+.isp-panel .isp-remove, .isp-panel [role=alert] { color:#b13630 }
+.isp-panel p { color:var(--muted); font-size:12px }
 @container (max-width: 480px) {
   .sub-panel th, .sub-panel td { padding-inline: 5px }
   .sub-panel th:last-child { width: 103px }

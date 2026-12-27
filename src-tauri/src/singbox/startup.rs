@@ -89,7 +89,7 @@ fn ping() -> bool {
         .is_some_and(|r| icmp_reply(r.status.success(), &r.stdout))
 }
 
-fn https(port: u16) -> Option<u64> {
+pub(super) fn https(port: u16) -> Option<u64> {
     let mut cmd = binary("curl.exe")?;
     let started = Instant::now();
     let r = cmd

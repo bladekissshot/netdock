@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { Activity, ArrowUp, Check, ChevronRight, CircleAlert, FileCheck2, FolderOpen, Globe2, Import, Network, Play, Plus, RefreshCw, Search, ShieldAlert, Square, Trash2 } from 'lucide-react'
-import { box, chooseExe, type Action, type RuleAction, type BoxView, type Catalog, type Subscription, type Plan, type Target } from './singbox'
+import { box, chooseExe, changeLanding, type Action, type RuleAction, type BoxView, type Catalog, type Subscription, type Plan, type Target, type LandingAction, type LandingEdit } from './singbox'
+import { TestLine, TestBatch, useLineTests, type LineTests } from './LineTests'
+import { LandingPanel } from './LandingPanel'
 import { SubscriptionPanel } from './SubscriptionPanel'
 import { RouteRules, RuleDialog, RuleSwitch } from './RouteRules'
 import { Mark } from './Mark'
@@ -27,6 +29,7 @@ function restartReason(view: BoxView, plan: Plan) {
   return ''
 }
 const actions: Record<Action, string> = {
+  ispBypass: '切换 ISP 熔断状态',
   apply: '应用设置', node: '切换机场节点', isp: '切换 ISP 线路', routeMode: '切换路由模式', ipv6Mode: '切换 IPv6 模式',
   domains: '更新优先规则', baseRules: '更新基础规则', apps: '更新应用规则',
   enableStartup: '开启自动连接', disableStartup: '关闭自动连接', ping: '探测 Google',
@@ -35,6 +38,7 @@ const actions: Record<Action, string> = {
   folder: '打开配置目录', reload: '从磁盘重新加载', refresh: '更新订阅',
 }
 const complete: Partial<Record<Action, string>> = {
+  ispBypass: 'ISP 熔断状态已更新',
   apply: '设置已应用', node: '机场节点已更新', isp: 'ISP 线路已更新', routeMode:'路由模式已更新', ipv6Mode:'IPv6 模式已更新',
   enableStartup: '已开启启动时自动连接', disableStartup: '已关闭启动时自动连接',
   import: '已读取本机配置', choose: '已读取所选配置', save: '已保存方案',
@@ -108,7 +112,7 @@ function Overview({draft, catalog, sites, update, open}:{
   const pinned = draft.domains.filter(r=>r.enabled && r.target==='isp' && ['full','suffix'].includes(r.kind))
   const personal = pinned.filter(r=>!sites.some(d=>r.suffix===d || r.suffix.endsWith('.'+d)))
   const rows = [
-    ['isp','账号网站','固定 ISP','ChatGPT、Gemini、漫画柜','rules'],
+    ['isp','账号网站',draft.ispBypass ? '机场 Proxy' : '固定 ISP','ChatGPT、Gemini、漫画柜','rules'],
     ['proxy','普通外网','机场 Proxy',selected.normal,'nodes'],
     ['direct','中国大陆','直连','大陆域名和 IP','rules'],
     ['office','公司网络','OpenConnect','跟随 OC 路由','settings'],
@@ -139,7 +143,7 @@ function Overview({draft, catalog, sites, update, open}:{
       <button className="link" onClick={()=>open('apps')}>{draft.tun ? draft.apps.length+' 条规则' : '未开启'}<ChevronRight size={14}/></button>
     </div>
     {draft.tun && <div className="sb-app-summary">
-      {draft.codexIsp ? <span>Codex 订阅 · Skydive <b>固定 ISP</b></span> : draft.codexApi ? <span>Codex 公司 API <b>OC / Proxy</b></span> : null}
+      {draft.codexIsp ? <span>Codex 订阅 · Skydive <b>{draft.ispBypass ? '机场 Proxy' : '固定 ISP'}</b></span> : draft.codexApi ? <span>Codex 公司 API <b>OC / Proxy</b></span> : null}
       <SteamPolicy/>
       <span>未选中应用 <b>直连</b></span>
     </div>}
@@ -157,8 +161,9 @@ function Overview({draft, catalog, sites, update, open}:{
   </div>
 }
 
-function Routes({ catalog, draft, update, running, missing, create, refresh }: {
+function Routes({ catalog, draft, update, running, missing, create, refresh, tests }: {
   catalog: Catalog; draft: Plan; update: Update; running: Plan | null; missing:BoxView['missing']; create:()=>void; refresh:()=>void
+  tests: LineTests
 }) {
   const [lane, setLane] = useState<Lane>('normal')
   const [search, setSearch] = useState('')
@@ -166,9 +171,11 @@ function Routes({ catalog, draft, update, running, missing, create, refresh }: {
   const list = useRef<HTMLDivElement>(null)
   const current = selection(catalog, draft)
   const normal = lane === 'normal'
+  const primary = catalog.landings[0]
+  const landing = normal ? null : primary.id
   const nodes: Array<Catalog['isp'][number] & { group?: string; protocol?: string }> = normal ? catalog.nodes : catalog.isp
   const chosen = normal ? draft.node || catalog.defaultNode : draft.isp
-  const active = running && (normal ? running.node || catalog.defaultNode : running.isp)
+  const active = running && (normal ? running.node || catalog.defaultNode : running.ispBypass ? null : running.isp)
   const cold = new Set(running ? missing?.[normal?'node':'isp'] : [])
   function state(id:string) {
     if (cold.has(id)) return '需重启'
@@ -189,30 +196,35 @@ function Routes({ catalog, draft, update, running, missing, create, refresh }: {
       <button className="secondary" onClick={refresh}><RefreshCw size={14}/>更新全部订阅</button>
     </div>
     <div className="sb-lanes">
-      {(['normal', 'isp'] as const).map(id => <button key={id} aria-pressed={lane === id}
+      {(['normal', 'isp'] as const).map(id => <div className="sb-lane" key={id}><button aria-pressed={lane === id}
         onClick={() => { setLane(id); setSearch(''); setGroup('') }}>
         <span>{id === 'normal' ? <Globe2 size={15}/> : <Network size={15}/>}
           {id === 'normal' ? 'Proxy · 机场节点' : 'ISP · 前置节点'}<ChevronRight size={14}/></span>
         <b title={current[id]}>{current[id]}</b>
-      </button>)}
+      </button>
+      <TestLine tests={tests} landing={id==='normal' ? null : primary.id}
+        id={id==='normal' ? draft.node || catalog.defaultNode : draft.isp}
+        name={current[id]} label={id==='normal' ? '测试 Proxy' : '测试 ISP'}/>
+      </div>)}
     </div>
     {normal ? <div className="sb-group-strip">
       {['', ...catalog.groups].map((name,i) => <button key={i} title={name || '全部服务器'} aria-pressed={group === name}
         onClick={() => setGroup(name)}><span>{name || '全部'}</span><small>{name ? nodes.filter(n=>n.group===name).length : nodes.length}</small></button>)}
-    </div> : null}
+    </div> : <small>测试完整链路 · 前置节点 → {primary.name}，可在「订阅」中单独测试和切换落地。</small>}
+    <TestBatch tests={tests} landing={landing} ids={results.map(n => n.id)}/>
     <div className="sb-list" ref={list} role="group" aria-label={normal ? '机场服务器' : 'ISP 前置线路'}>
-      <div className="sb-node sb-colhead"><span>#</span><span>服务器别名</span><span>{normal ? '协议' : '类型'}</span><span>{normal ? '订阅分组' : '落地'}</span><span>状态</span></div>
-      {!normal && <button className="sb-node" aria-pressed={!chosen} onClick={() => change('')}>
-        <Activity size={16} className="blue"/><b>自动优选</b><small>自动测速</small><small>固定 ISP</small>
+      <div className="sb-node-row sb-colhead"><div className="sb-node"><span>#</span><span>服务器别名</span><span>{normal ? '协议' : '类型'}</span><span>{normal ? '订阅分组' : '落地'}</span><span>状态</span></div><span>连通性</span></div>
+      {!normal && <div className="sb-node-row"><button className="sb-node" aria-pressed={!chosen} onClick={() => change('')}>
+        <Activity size={16} className="blue"/><b>自动优选</b><small>自动测速</small><small title={primary.name}>{primary.name}</small>
         <small>{state('')}</small>
-      </button>}
-      {results.map((n,i) => <button className="sb-node" key={n.id} aria-pressed={n.id === chosen} onClick={() => change(n.id)}>
+      </button><TestLine tests={tests} landing={landing} id="" name="自动优选"/></div>}
+      {results.map((n,i) => <div className="sb-node-row" key={n.id}><button className="sb-node" aria-pressed={n.id === chosen} onClick={() => change(n.id)}>
         {n.id === chosen ? <Check size={15}/> : <small>{i+1}</small>}
         <b title={n.name}>{n.name}</b><small>{n.protocol ?? '代理链'}</small>
-        <small title={n.group}>{n.group ?? '固定 ISP'}</small>
+        <small title={n.group ?? primary.name}>{n.group ?? primary.name}</small>
         <small className="sb-state">{n.insecure && <span title="此线路跳过证书验证"><ShieldAlert size={13}/></span>}
           {state(n.id)}</small>
-      </button>)}
+      </button><TestLine tests={tests} landing={landing} id={n.id} name={n.name}/></div>)}
       {!results.length && <p className="sb-none">没有匹配的服务器，请检查筛选或更新订阅。</p>}
     </div>
     <div className="sb-row sb-help"><small>共 {results.length} 条{running && ' · 点击切换，新连接生效'}</small>
@@ -329,8 +341,8 @@ function Settings({ view, draft, update }: { view: BoxView; draft: Plan; update:
       <button className="link" onClick={() => update({ port: 10808, ispPort: 10809 })}>填入原端口</button>
     </div>
     <div className="sb-insecure">
-      <Toggle label="允许使用跳过证书验证的线路" enabled={draft.acceptInsecure} change={acceptInsecure => update({ acceptInsecure })}/>
-      <p>此类线路无法确认对端身份。切换节点或前置线路后需重新确认。</p>
+      <Toggle label="手动连接时允许使用跳过证书验证的线路" enabled={draft.acceptInsecure} change={acceptInsecure => update({ acceptInsecure })}/>
+      <p>此类线路无法确认对端身份。手动切换线路时可能需要重新确认。自动连接按已保存的线路启动，不受此开关影响。</p>
     </div>
     {view.running && <p>请先停止托管代理，再重新导入或从磁盘加载配置。</p>}
   </>
@@ -360,7 +372,7 @@ function ConfirmDialog({ action, view, draft, cancel, submit }: {
     {start && current ? <>
       <div className="sb-facts">
         <span>常规入口 · {draft.port}</span><b>{current.normal}</b>
-        <span>ISP 入口 · {draft.ispPort}</span><b>{current.isp}</b>
+        <span>ISP 入口 · {draft.ispPort}</span><b>{draft.ispBypass ? '熔断中 · Proxy' : current.isp}</b>
         {!switching && <><span>系统代理</span><b>{proxyMode(draft)}</b>
         <span>路由模式</span><b>{modes[draft.routeMode]}</b>
         <span>应用 TUN</span><b>{draft.tun ? '开启 · ' + draft.apps.length + ' 条进程规则' : '关闭'}</b>
@@ -389,6 +401,7 @@ function ConfirmDialog({ action, view, draft, cancel, submit }: {
 export function SingBox({ record }: { record: (message: string) => void }) {
   const [create, setCreate] = useState(false)
   const [revision, setRevision] = useState(0)
+  const tests = useLineTests(revision)
   const [view, setView] = useState<BoxView>()
   const [draft, setDraft] = useState<Plan>()
   const [busy, setBusy] = useState<Action | 'pick' | null>('view')
@@ -467,6 +480,21 @@ export function SingBox({ record }: { record: (message: string) => void }) {
     } finally { if (id === sequence.current) setBusy(null) }
   }
 
+  async function manageLanding(action: LandingAction, input: LandingEdit | {id:string}) {
+    const id = ++sequence.current
+    setBusy('save')
+    setError('')
+    setNotice('')
+    try {
+      const next = await changeLanding(action, input)
+      if (id !== sequence.current) return
+      setView(next)
+      setNotice(next.notice)
+      setRevision(n => n+1)
+      setStale(false)
+    } finally { if (id === sequence.current) setBusy(null) }
+  }
+
   async function request(action: Action, plan?: Plan) {
     const id = ++sequence.current
     setBusy(action)
@@ -489,12 +517,13 @@ export function SingBox({ record }: { record: (message: string) => void }) {
       }
       if (action==='node' || action==='isp') {
         setDraft(prev => prev && {...prev,[action]:next.plan[action],acceptInsecure:next.plan.acceptInsecure})
-      } else if (isRuleAction(action) || action==='routeMode' || action==='ipv6Mode') {
+      } else if (isRuleAction(action) || action==='routeMode' || action==='ipv6Mode' || action==='ispBypass') {
         setDraft(prev => prev && {...prev,[action]:next.plan[action]})
       } else if (!draft || load || action === 'save' || action === 'start' || action === 'apply') setDraft(next.plan)
+      if (load || action==='start') setRevision(n=>n+1)
       if (load) setPanel('overview')
       setNotice(next.notice || complete[action] || '')
-      if (complete[action]) record('sing-box · ' + complete[action])
+      if (complete[action]) record('sing-box · ' + (action === 'ispBypass' ? next.notice : complete[action]))
     } catch (reason) {
       if (sequence.current !== id) return
       setError(typeof reason === 'string' && !reason.includes('invoke') ? reason : '操作未完成，请刷新后重试。')
@@ -564,6 +593,7 @@ export function SingBox({ record }: { record: (message: string) => void }) {
   const invalid = draft && validation(draft)
   const dirty = draft && JSON.stringify(draft) !== JSON.stringify(view?.plan)
   const active = !stale && view?.running ? view.active : null
+  const bypass = view?.active?.ispBypass ?? view?.plan.ispBypass
   const reason = view && draft ? restartReason(view,draft) : ''
   const pending = active && (reason || JSON.stringify(draft) !== JSON.stringify(active))
   const portsBusy = view?.portsBusy && draft?.port === view.plan.port && draft?.ispPort === view.plan.ispPort
@@ -580,13 +610,13 @@ export function SingBox({ record }: { record: (message: string) => void }) {
         <small>{view?.version && 'v' + view.version}{catalog && ' · ' + catalog.groups.length + ' 组 · ' + catalog.nodes.length + ' 个节点'}</small>
       </div>
       {view && (catalog || view.autoConnect) && <button className="sb-auto" role="switch" aria-checked={view.autoConnect}
-        title="下次打开 NetDock 时，沿用上次保存的节点、系统代理和分流设置。开关立即保存。"
+        title="下次打开 NetDock 时沿用已保存的方案。线路跳过证书验证时仅提示，不阻止自动连接。开关立即保存。"
         disabled={disabled} onClick={() => request(view.autoConnect ? 'disableStartup' : 'enableStartup')}>
         自动连接<span className="switch"/>
       </button>}
       <button className="icon" aria-label="刷新托管状态" disabled={!!busy} onClick={() => request(view ? 'status' : 'view')}><RefreshCw size={16}/></button>
       {view?.running && <>
-        <button className="secondary" title="通过两个入口访问 Google 204 和 Cloudflare Trace，对比公网出口" disabled={disabled || stale} onClick={() => request('test')}><Activity size={15}/>测试出口</button>
+        <button className="secondary" title={bypass ? '测试两个入口的连通性，固定入口已改走 Proxy' : '通过两个入口访问 Google 204 和 Cloudflare Trace，对比公网出口'} disabled={disabled || stale} onClick={() => request('test')}><Activity size={15}/>测试出口</button>
         <button className="secondary sb-stop" disabled={disabled} onClick={() => setConfirm('stop')}><Square size={13}/>停止</button>
       </>}
     </div>
@@ -600,11 +630,25 @@ export function SingBox({ record }: { record: (message: string) => void }) {
         <div className="sb-tabs" role="group" aria-label="代理方案">
           {(Object.keys(panels) as Panel[]).map(id => <button key={id} aria-pressed={panel === id} onClick={() => setPanel(id)}>{panels[id]}</button>)}
         </div>
-        {panel === 'nodes' && <Routes catalog={catalog} draft={draft} update={switchLine} running={active} missing={view.missing}
+        {(panel === 'subs' || bypass) && <div className={'sb-row sb-isp-bypass' + (bypass ? ' enabled' : '')}>
+          {bypass ? <CircleAlert size={18}/> : <Network size={18}/>}
+          <div className="grow">
+            <strong>{bypass ? (view.running ? 'ISP 已熔断 · 改走 Proxy' : 'ISP 已熔断 · 启动后走 Proxy') : 'ISP 熔断'}</strong>
+            <small>{bypass ? '原规则和线路已保留。可单独测试 ISP 地址，恢复后取消熔断。' :
+              '将原走 ISP 的网站、应用和固定入口切到当前 Proxy。相关连接可能需要重连。'}</small>
+          </div>
+          {panel === 'subs' ? <button className="secondary" disabled={stale}
+            onClick={() => request('ispBypass', {...view.plan, ispBypass: !bypass})}>
+            {bypass ? '取消熔断' : '熔断 ISP'}
+          </button> : <button className="link" onClick={() => setPanel('subs')}>前往订阅<ChevronRight size={14}/></button>}
+        </div>}
+        {panel === 'nodes' && <Routes catalog={catalog} draft={draft} update={switchLine} running={active} missing={view.missing} tests={tests}
           create={()=>{setCreate(true);setPanel('subs')}} refresh={()=>setConfirm('refresh')}/>}
-        {panel === 'subs' && <SubscriptionPanel revision={revision} createOnOpen={create} created={()=>setCreate(false)}
+        {panel === 'subs' && <><SubscriptionPanel revision={revision} createOnOpen={create} created={()=>setCreate(false)}
           onSave={(group,refresh)=>manageGroup(refresh?'editAndRefresh':'editGroup',group)}
-          onRefresh={group=>manageGroup(group?'updateOne':'refresh',group)}/>}
+          onRefresh={group=>manageGroup(group?'updateOne':'refresh',group)}/>
+          <LandingPanel revision={revision} running={!!active} bypass={!!bypass} tests={tests} save={manageLanding}
+            hop={draft.isp} hopName={selection(catalog,draft).isp}/></>}
         {panel === 'overview' && <Overview draft={draft} catalog={catalog} sites={view.ispSites} update={updateRules} open={setPanel}/>}
         {panel === 'rules' && <>
           {draft.routeMode !== 'rule' && <div className="sb-message">当前为{modes[draft.routeMode]}，常规入口不使用自定义规则。
@@ -659,7 +703,7 @@ export function SingBox({ record }: { record: (message: string) => void }) {
           <div className="sb-row">
             <span className="grow"><small>{busyLabel ? '正在' + busyLabel + '…' : reason ? reason+'，需重启' : dirty ? '修改待保存' : pending ? '有设置待应用' : ''}</small>
               {selection(catalog, draft).insecure && <button className="sb-risk" title="所选线路包含跳过证书验证的节点，点击查看" onClick={() => setPanel('settings')}>
-                <ShieldAlert size={15}/>{draft.acceptInsecure ? '已跳过证书验证' : '证书风险待确认'}
+                <ShieldAlert size={15}/>含跳过证书验证的节点
               </button>}
               {dirty && <button className="link" onClick={() => update(view.plan)}>撤销修改</button>}</span>
             <button className="secondary" disabled={!!invalid} onClick={() => request('check', draft)}><FileCheck2 size={15}/>校验</button>

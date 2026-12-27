@@ -17,6 +17,7 @@ export type CodexView = {
   tools: boolean
   company: boolean | null
   isp: boolean | null
+  ispBypass: boolean
   proxy: boolean | null
   cancellable: boolean
 }

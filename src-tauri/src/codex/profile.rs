@@ -30,6 +30,7 @@ const STORAGE: &str = "无法安全写入 Codex 配置，请检查目录权限�
 const NO_BACKUP: &str = "缺少可用的公司 API 原始配置，未切换";
 const UNKNOWN: &str = "未识别出可管理的公司 API 或 ChatGPT 配置，未切换";
 const BOM: &[u8] = b"\xef\xbb\xbf";
+const SUBSCRIPTION_CONTEXT_WINDOW: i64 = 872_000;
 
 // These values configure model transport, authentication or the company's
 // model catalog. Projects, desktop settings, tools and workspace policy stay.
@@ -218,16 +219,20 @@ fn render(doc: &DocumentMut, style: &[u8]) -> Result<Bytes> {
     Ok(out)
 }
 
-fn for_subscription(api: &[u8], port: Option<u16>) -> Result<Bytes> {
-    let mut doc = parse(api)?;
-    company(&doc).ok_or(UNKNOWN)?;
-    tools::configure(&mut doc, None)?;
-    for &key in API_KEYS {
-        doc.remove(key);
+fn for_subscription(raw: &[u8], port: Option<u16>) -> Result<Bytes> {
+    let mut doc = parse(raw)?;
+    if company(&doc).is_some() {
+        tools::configure(&mut doc, None)?;
+        for &key in API_KEYS {
+            doc.remove(key);
+        }
+        doc["model_provider"] = value("openai");
+    } else if !subscription(&doc) {
+        return Err(UNKNOWN.into());
     }
-    doc["model_provider"] = value("openai");
+    doc["model_context_window"] = value(SUBSCRIPTION_CONTEXT_WINDOW);
     tools::configure(&mut doc, port)?;
-    render(&doc, api)
+    render(&doc, raw)
 }
 
 // Use the original bytes whenever possible. If the desktop changed unrelated
@@ -375,9 +380,8 @@ pub fn switch(home: &Path, expected: &str, target: Target) -> Result<Change> {
             )?;
             with_tool_port(&api, Some(port))?
         }
-        ("subscription", Target::Subscription(port)) | ("api", Target::Api(port)) => {
-            with_tool_port(&before, Some(port))?
-        }
+        ("subscription", Target::Subscription(port)) => for_subscription(&before, Some(port))?,
+        ("api", Target::Api(port)) => with_tool_port(&before, Some(port))?,
         _ => return Err(UNKNOWN.into()),
     };
     if backup(&path)? != saved {
@@ -425,8 +429,8 @@ model_provider = "testing"
 model = "mock"
 model_catalog_json = "/tmp/mock.json"
 forced_login_method = "api"
-model_context_window = 99001
-model_auto_compact_token_limit = 90000
+model_context_window = 1050000
+model_auto_compact_token_limit = 800000
 model_reasoning_effort = "medium"
 openai_base_url = "https://not-a-subscription.invalid"
 [model_providers.testing]
@@ -493,8 +497,11 @@ pinned = true
         assert!(raw.starts_with(BOM));
         assert!(!String::from_utf8_lossy(&raw).contains("DUMMY"));
         let doc = parse(&raw).unwrap();
-        for k in API_KEYS.iter().copied().filter(|k| *k != "model_provider") {
-            assert!(!doc.contains_key(k));
+        assert_eq!(doc["model_context_window"].as_integer(), Some(872_000));
+        for &k in API_KEYS {
+            if !matches!(k, "model_provider" | "model_context_window") {
+                assert!(!doc.contains_key(k));
+            }
         }
         assert_eq!(doc["model_reasoning_effort"].as_str(), Some("medium"));
         assert_eq!(
@@ -513,6 +520,19 @@ pinned = true
     }
 
     #[test]
+    fn subscription_recheck_overrides_window_and_can_roll_back() {
+        let original = b"model = 'custom'\nmodel_context_window = 272000\n";
+        let f = Fixture::new(original);
+        let change = f.change(true);
+        let doc = parse(&read(&f.config()).unwrap()).unwrap();
+        assert_eq!(doc["model_context_window"].as_integer(), Some(872_000));
+        assert_eq!(doc["model"].as_str(), Some("custom"));
+        assert!(!f.saved().exists());
+        change.rollback().unwrap();
+        assert_eq!(fs::read(f.config()).unwrap(), original);
+    }
+
+    #[test]
     fn tool_proxy_upgrades_an_existing_subscription_and_preserves_other_variables() {
         let f = Fixture::new(
             b"model_provider = 'openai'\n[shell_environment_policy.set]\nKEEP = 'yes'\n",
@@ -521,6 +541,7 @@ pinned = true
         let active = inspect(&f.0).unwrap();
         assert_eq!(active.tool_port, Some(20809));
         let doc = parse(&read(&f.config()).unwrap()).unwrap();
+        assert_eq!(doc["model_context_window"].as_integer(), Some(872_000));
         let vars = &doc["shell_environment_policy"]["set"];
         assert_eq!(vars["HTTPS_PROXY"].as_str(), Some("http://127.0.0.1:20809"));
         assert_eq!(vars["KEEP"].as_str(), Some("yes"));
@@ -591,12 +612,22 @@ pinned = true
         assert!(!api.contains_key("projects"));
         assert_eq!(api["desktop"]["pinned"].as_bool(), Some(false));
         assert_eq!(api["model_provider"].as_str(), Some("testing"));
+        assert_eq!(api["model_context_window"].as_integer(), Some(1_050_000));
+        assert_eq!(
+            api["model_auto_compact_token_limit"].as_integer(),
+            Some(800_000)
+        );
         assert_eq!(api["plugins"]["mock"]["enabled"].as_bool(), Some(true));
         api["desktop"]["mode"] = value("test");
         fs::write(f.config(), api.to_string()).unwrap();
         back.rollback().unwrap();
         let final_doc = parse(&read(&f.config()).unwrap()).unwrap();
         assert!(subscription(&final_doc));
+        assert_eq!(
+            final_doc["model_context_window"].as_integer(),
+            Some(872_000)
+        );
+        assert!(!final_doc.contains_key("model_auto_compact_token_limit"));
         assert_eq!(final_doc["desktop"]["mode"].as_str(), Some("test"));
     }
 

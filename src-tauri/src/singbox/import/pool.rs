@@ -5,6 +5,16 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 
+pub(crate) const ISP_CHAIN: &str = "nd-isp-chain";
+
+// Every ISP consumer, including DNS and the dedicated listener, uses this
+// outer selector. Switching it leaves both inner node selections intact.
+pub(crate) fn isp_selector(bypass: bool) -> Value {
+    json!({"type":"selector","tag":"isp","outbounds":[ISP_CHAIN,"proxy"],
+        "default":if bypass { "proxy" } else { ISP_CHAIN },
+        "interrupt_exist_connections":true})
+}
+
 fn tag(prefix: &str, data: impl serde::Serialize) -> String {
     let digest = Sha256::digest(serde_json::to_vec(&data).unwrap());
     format!(
@@ -46,10 +56,15 @@ impl Pool {
             .clone();
         proxy.insert(String::new(), default);
         let mut paths = Vec::new();
+        let landing = source
+            .nodes
+            .iter()
+            .find(|n| n.id == source.landing)
+            .ok_or(GROUP)?;
         for id in &source.isp {
-            let mut end = (*records.get(source.landing.as_str()).ok_or(GROUP)?).clone();
+            let mut end = landing.outbound.clone();
             end["detour"] = json!(proxy.get(id).ok_or(GROUP)?);
-            let path = tag("path", &end);
+            let path = tag("path", (&end, landing.expected_ip));
             end["tag"] = json!(path);
             isp.insert(id.clone(), path.clone());
             paths.push(path);
@@ -72,7 +87,7 @@ impl Pool {
     pub(crate) fn compile(mut self, plan: &Plan) -> Result<Vec<Value>> {
         for (group, items, id) in [
             ("proxy", self.proxy, &plan.node),
-            ("isp", self.isp, &plan.isp),
+            (ISP_CHAIN, self.isp, &plan.isp),
         ] {
             let selected = items.get(id).ok_or("所选线路已不存在，请重新选择")?;
             let mut tags: Vec<_> = items.values().collect();
@@ -82,6 +97,7 @@ impl Pool {
                 .push(json!({"tag":group,"type":"selector","outbounds":tags,
                 "default":selected,"interrupt_exist_connections":false}));
         }
+        self.outbounds.push(isp_selector(plan.isp_bypass));
         Ok(self.outbounds)
     }
 
@@ -120,6 +136,11 @@ pub(crate) fn unsafe_tls(config: &Value) -> bool {
         .filter_map(|o| Some((o["tag"].as_str()?, o)))
         .collect();
     let mut todo = vec!["proxy", "isp"];
+    // The configured chain remains loaded (including URLTest probes) and
+    // can be restored without selecting a new node or granting new consent.
+    if items.contains_key(ISP_CHAIN) {
+        todo.push(ISP_CHAIN);
+    }
     let mut seen = HashSet::new();
     while let Some(name) = todo.pop() {
         if !seen.insert(name) {
