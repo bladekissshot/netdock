@@ -3,15 +3,20 @@
 //! neither restart the proxy nor save unrelated edits in the UI.
 use super::{storage, Plan};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use std::{
     ffi::OsString,
     os::windows::{ffi::OsStringExt, process::CommandExt},
-    path::{Path, PathBuf},
+    path::PathBuf,
+};
+use std::{
+    path::Path,
     process::{Command, Stdio},
     sync::{Arc, OnceLock},
     thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::{
     SystemInformation::GetSystemDirectoryW, Threading::CREATE_NO_WINDOW,
 };
@@ -60,6 +65,18 @@ pub(super) struct Probe {
 
 pub(super) type Sample = Arc<OnceLock<Probe>>;
 
+#[cfg(target_os = "macos")]
+fn binary(name: &str) -> Option<Command> {
+    let mut cmd = Command::new(match name {
+        "ping.exe" => "/sbin/ping",
+        "curl.exe" => "/usr/bin/curl",
+        _ => return None,
+    });
+    cmd.stdin(Stdio::null()).stderr(Stdio::null());
+    Some(cmd)
+}
+
+#[cfg(windows)]
 pub(super) fn binary(name: &str) -> Option<Command> {
     let mut data = [0u16; 1024];
     // Windows returns the character count without the terminator on success.
@@ -82,9 +99,11 @@ fn icmp_reply(success: bool, bytes: &[u8]) -> bool {
 fn ping() -> bool {
     binary("ping.exe")
         .and_then(|mut cmd| {
-            cmd.args(["-4", "-n", "1", "-w", "3000", "www.google.com"])
-                .output()
-                .ok()
+            #[cfg(windows)]
+            let args = ["-4", "-n", "1", "-w", "3000", "www.google.com"];
+            #[cfg(target_os = "macos")]
+            let args = ["-n", "-c", "1", "-W", "3000", "www.google.com"];
+            cmd.args(args).output().ok()
         })
         .is_some_and(|r| icmp_reply(r.status.success(), &r.stdout))
 }
@@ -97,7 +116,7 @@ pub(super) fn https(port: u16) -> Option<u64> {
             "-q",
             "--silent",
             "--output",
-            "NUL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
             "--write-out",
             "%{response_code}",
             "--max-time",
@@ -145,7 +164,10 @@ mod tests {
     use super::*;
     #[test]
     fn independent_toggle_keeps_saved_system_proxy_and_tun_modes() {
-        let dir = std::env::temp_dir().join(format!("netdock-startup-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("netdock-startup-{}", uuid::Uuid::new_v4()));
         let saved = Plan {
             node: "selected".into(),
             isp: "hop".into(),

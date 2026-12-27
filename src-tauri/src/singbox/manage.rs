@@ -19,7 +19,7 @@ use tauri::{AppHandle, Manager};
 const TLS: &str = "所选线路包含跳过 TLS 证书验证的节点，请先在接入设置确认或换线";
 const BUSY: &str = "sing-box 正在执行其他操作，请稍后重试";
 const OFF: &str = "请先停止托管代理再更新配置文件";
-const DEV: &str = "请使用打包后的 Windows 桌面应用";
+const DEV: &str = "请使用打包后的桌面应用";
 const NO_SOURCE: &str = "请先导入本机配置，或重新加载有效的 profile.json 和 plan.json";
 const DIR: &str = "无法访问 sing-box 本地配置目录";
 
@@ -57,6 +57,7 @@ impl Controller {
         Ok(result)
     }
 
+    #[cfg(windows)]
     pub(crate) fn isp_bypassed(&self, app: &AppHandle) -> Result<bool, String> {
         let mut state = self.0.try_lock().map_err(|_| BUSY)?;
         state.init(&root(app)?);
@@ -66,6 +67,7 @@ impl Controller {
 struct Active {
     // Pin the expected exit to the running core, even across pending edits and rollback.
     landing_ip: Option<std::net::IpAddr>,
+    #[cfg(windows)]
     id: uuid::Uuid,
     sample: startup::Sample,
     running: runtime::Running,
@@ -107,6 +109,10 @@ pub fn choose_app(app: &AppHandle) -> Result<Option<String>, String> {
     else {
         return Ok(None);
     };
+    #[cfg(target_os = "macos")]
+    if path.extension().is_some_and(|e| e == "app") && path.is_dir() {
+        return Ok(Some(path.to_str().ok_or("不支持该程序路径")?.into()));
+    }
     bindings::check_local_file(&path)?;
     Ok(Some(path.to_str().ok_or("不支持该程序路径")?.into()))
 }
@@ -114,21 +120,27 @@ pub fn choose_app(app: &AppHandle) -> Result<Option<String>, String> {
 pub(super) fn compile(source: &Snapshot, plan: &Plan) -> Result<Value, String> {
     let mut sets = import::live::Sets::default();
     let mut cfg = import::compile_with(source, plan, Some(&mut sets))?;
-    let mut company = String::new();
-    if plan.codex_isp || plan.codex_api {
-        if !plan.tun || plan.codex_isp == plan.codex_api {
-            return Err("Codex 专用策略需要应用 TUN".into());
+    let company = if plan.codex_isp || plan.codex_api {
+        #[cfg(target_os = "macos")]
+        return Err("请先解除 Windows 版 Codex 专用策略".into());
+        #[cfg(windows)]
+        {
+            if !plan.tun || plan.codex_isp == plan.codex_api {
+                return Err("Codex 专用策略需要应用 TUN".into());
+            }
+            let company = crate::codex::company_host()?;
+            install_codex_rules(&mut cfg, &company, plan.codex_isp)?;
+            provider_selector(&mut cfg, &mut sets, plan.codex_isp)?;
+            company
         }
-        company = crate::codex::company_host()?;
-        install_codex_rules(&mut cfg, &company, plan.codex_isp)?;
-        provider_selector(&mut cfg, &mut sets, plan.codex_isp)?;
     } else {
         let rules = web_rules(&mut cfg)?;
         cfg["route"]["rules"]
             .as_array_mut()
             .ok_or(NO_SOURCE)?
             .splice(0..0, rules);
-    }
+        String::new()
+    };
     // User-pinned sites have the same priority as account sites, including
     // when a different mode is selected for the explicit normal listener.
     sets.add(
@@ -153,21 +165,23 @@ pub(super) fn compile(source: &Snapshot, plan: &Plan) -> Result<Value, String> {
             return Err("应用 TUN 至少需要一条进程规则".into());
         }
         restrict_tun(&mut cfg, &[], import::BROWSERS)?;
+        #[cfg(windows)]
         if plan.system_proxy {
             cfg["inbounds"].as_array_mut().ok_or(NO_SOURCE)?.push(json!({
                 "type":"mixed","tag":"wininet","listen":system::MANAGED_IP,"listen_port":plan.port
             }));
         }
         cfg["route"]["auto_detect_interface"] = json!(true);
-        cfg["inbounds"]
-            .as_array_mut()
-            .ok_or(NO_SOURCE)?
-            .push(json!({
-                "type":"tun","tag":"app-tun","interface_name":"NetDock-TUN",
-                "address":["172.30.254.1/30","fdfe:dcba:9876::1/126"],
-                "auto_route":true,"strict_route":false,"stack":"mixed",
-                "route_exclude_address":vpn.exclude
-            }));
+        let mut tun = json!({
+            "type":"tun","tag":"app-tun",
+            "address":["172.30.254.1/30","fdfe:dcba:9876::1/126"],
+            "auto_route":true,"strict_route":false,"stack":"mixed",
+            "route_exclude_address":vpn.exclude
+        });
+        if cfg!(windows) {
+            tun["interface_name"] = json!("NetDock-TUN");
+        }
+        cfg["inbounds"].as_array_mut().ok_or(NO_SOURCE)?.push(tun);
     }
     steam::install(&mut cfg, plan)?;
     office::install(&mut cfg, plan, &vpn, &source.oc_domains, &company)?;
@@ -178,6 +192,9 @@ pub(super) fn compile(source: &Snapshot, plan: &Plan) -> Result<Value, String> {
 // with auto_detect_interface. Sending it DIRECT a second time creates a
 // new socket and repeats the cycle. Match the managed core only, never
 // the original application's datagram or either explicit proxy listener.
+#[cfg(target_os = "macos")]
+const MANAGED_CORE: &str = r"/Contents/Resources/core/sing-box$";
+#[cfg(windows)]
 const MANAGED_CORE: &str =
     r"(?i)[\\/]app\.netdock\.desktop[\\/]singbox[\\/]core[\\/]sing-box\.exe$";
 
@@ -231,11 +248,7 @@ fn restrict_tun(cfg: &mut Value, apps: &[super::AppRule], browsers: &str) -> Res
     // Windows DNS Client often owns the socket instead of the caller.
     // Use a non-proxied resolver for shared lookups after the narrowly
     // scoped office / account rules. Never send the TUN resolver to itself.
-    let direct = cfg["dns"]["servers"]
-        .as_array()
-        .ok_or(NO_SOURCE)?
-        .iter()
-        .find(|s| s["type"] == "https" && s.get("detour").is_none())
+    let direct = import::direct_resolver(cfg)
         .and_then(|s| s["tag"].as_str())
         .ok_or(NO_SOURCE)?
         .to_owned();
@@ -249,11 +262,14 @@ fn restrict_tun(cfg: &mut Value, apps: &[super::AppRule], browsers: &str) -> Res
 }
 // Match the package root, including the independently versioned PrimaryRuntime.
 // Names like node.exe and pwsh.exe alone would redirect unrelated system tools.
+#[cfg(windows)]
 const CODEX_EXE: &str = r"(?i)(^|\\)(codex|chatgpt|codex-app-server)\.exe$";
 // The installed Skydive binary also matches CODEX_PACKAGE. Only subscription
 // mode adds the shell alias, resource path and bare-name fallback. Do not
 // persist these as general application rules when changing providers.
+#[cfg(windows)]
 const SKYDIVE_SUBSCRIPTION: &str = r"(?i)(^skydive\.exe$|[\\/]resources[\\/]skydive[\\/]skydive\.exe$|(^|[\\/])openai-skydive-taskbar\.exe$)";
+#[cfg(windows)]
 const CODEX_PACKAGE: &str = r"(?i)\\WindowsApps\\OpenAI\.Codex(_[^\\]+__2p2nqsd0c76g0|PrimaryRuntime\.v[^\\]+__3k8sg7r9htsxt)\\.+\.exe$";
 use super::web::ISP_WEB_DOMAINS;
 fn web_rules(cfg: &mut Value) -> Result<Vec<Value>, String> {
@@ -273,6 +289,7 @@ fn web_rules(cfg: &mut Value) -> Result<Vec<Value>, String> {
 // Keep the account-site and fixed-inlet policies independent of the
 // desktop provider. Its selector is changed only in the verified switch
 // transaction after the desktop has closed.
+#[cfg(windows)]
 fn provider_selector(
     cfg: &mut Value,
     sets: &mut import::live::Sets,
@@ -306,8 +323,10 @@ fn provider_selector(
     Ok(())
 }
 
+#[cfg(windows)]
 const PROBE_EXE: &str = r"(?i)(^|\\)netdock\.exe$";
 
+#[cfg(windows)]
 fn install_codex_rules(cfg: &mut Value, company: &str, subscription: bool) -> Result<(), String> {
     if !subscription && company.is_empty() {
         return Err("未找到公司 API 网关，未启用普通代理分流".into());
@@ -352,6 +371,7 @@ fn install_codex_rules(cfg: &mut Value, company: &str, subscription: bool) -> Re
     Ok(())
 }
 
+#[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CodexRoute {
     id: uuid::Uuid,
@@ -362,6 +382,7 @@ pub(crate) struct CodexRoute {
     pub api: bool,
     pub normal_port: u16,
 }
+#[cfg(windows)]
 impl CodexRoute {
     pub fn verify(self) -> Result<(), String> {
         if self.isp_bypass {
@@ -374,6 +395,7 @@ impl CodexRoute {
         }
     }
 }
+#[cfg(windows)]
 fn route(active: &mut Active) -> Option<CodexRoute> {
     if !active.running.alive() {
         return None;
@@ -390,11 +412,13 @@ fn route(active: &mut Active) -> Option<CodexRoute> {
         normal_port: active.plan.port,
     })
 }
+#[cfg(windows)]
 pub(crate) fn codex_route(app: &AppHandle) -> Option<CodexRoute> {
     let controller = app.state::<Controller>();
     let mut state = controller.0.try_lock().ok()?;
     route(state.active.as_mut()?)
 }
+#[cfg(windows)]
 fn set_codex_mode(plan: &mut Plan, subscription: bool) {
     plan.tun = true;
     plan.codex_isp = subscription;
@@ -422,6 +446,7 @@ fn set_codex_mode(plan: &mut Plan, subscription: bool) {
     }
 }
 
+#[cfg(windows)]
 impl CodexRoute {
     pub fn matches_mode(self, subscription: bool) -> bool {
         if subscription {
@@ -438,6 +463,7 @@ impl CodexRoute {
 // The desktop is closed before the adapter changes. Never hold the state
 // mutex during login, network checks or config edits. Codex's busy flag
 // excludes other writers until the operation has committed or rolled back.
+#[cfg(windows)]
 pub(crate) fn with_codex_route<T>(
     app: &AppHandle,
     subscription: bool,
@@ -649,19 +675,19 @@ impl Active {
             }
             changes.push((index, group, old.to_owned(), selected));
         }
-        let windows = plan.system_proxy != self.plan.system_proxy
+        let change_proxy = plan.system_proxy != self.plan.system_proxy
             || plan.clear_proxy != self.plan.clear_proxy
             || (plan.system_proxy && plan.bypass != self.plan.bypass);
         let mut attempted = 0;
-        let mut changed_windows = false;
+        let mut proxy_changed = false;
         let result = (|| {
             for (_, group, _, new) in &changes {
                 attempted += 1;
                 self.running.select(group, new)?;
             }
-            if windows {
+            if change_proxy {
                 system::change(dir, &self.plan, &plan)?;
-                changed_windows = true;
+                proxy_changed = true;
             }
             if matches!(action, "node" | "isp" | "ispBypass") {
                 persist()
@@ -670,7 +696,7 @@ impl Active {
             }
         })();
         if let Err(err) = result {
-            let mut restored = !changed_windows || system::change(dir, &plan, &self.plan).is_ok();
+            let mut restored = !proxy_changed || system::change(dir, &plan, &self.plan).is_ok();
             for (_, group, old, _) in changes[..attempted].iter().rev() {
                 restored &= self.running.select(group, old).is_ok();
             }
@@ -681,7 +707,10 @@ impl Active {
             };
         }
         if !changes.is_empty() {
-            self.id = uuid::Uuid::new_v4();
+            #[cfg(windows)]
+            {
+                self.id = uuid::Uuid::new_v4();
+            }
             if !matches!(action, "provider" | "ispBypass") {
                 self.sample = startup::begin(plan.port);
             }
@@ -699,7 +728,10 @@ impl Active {
 
 impl State {
     fn load(&mut self, dir: &Path) -> Result<(), String> {
-        let (source, mut plan) = storage::load(dir)?;
+        let (source, plan) = storage::load(dir)?;
+        #[cfg(windows)]
+        let mut plan = plan;
+        #[cfg(windows)]
         // Older builds kept ISP enabled when returning to the company API.
         if plan.codex_api || plan.codex_isp {
             set_codex_mode(&mut plan, !crate::codex::in_company_mode());
@@ -729,7 +761,7 @@ impl State {
             || plan.tun != prev.tun
             || plan.codex_isp != prev.codex_isp
             || plan.codex_api != prev.codex_api
-            || (plan.tun && plan.system_proxy && !active.wininet())
+            || (cfg!(windows) && plan.tun && plan.system_proxy && !active.wininet())
             || unavailable(&self.missing, "node", &plan.node)
             || unavailable(&self.missing, "isp", &plan.isp)
     }
@@ -763,7 +795,7 @@ impl State {
         } else if (active.plan.system_proxy || active.plan.clear_proxy) && !system::owned(dir) {
             active.plan.system_proxy = false;
             active.plan.clear_proxy = false;
-            self.notice = "Windows 代理已被外部更改，当前不再标记为已接管。".into();
+            self.notice = "系统代理已被外部更改，当前不再标记为已接管。".into();
         }
     }
     fn stop(&mut self, dir: &Path) -> Result<(), String> {
@@ -778,7 +810,7 @@ impl State {
         self.active = None;
         self.startup_error = false;
         self.notice = if !clean {
-            "Windows 代理已在外部修改，已保留外部设置".into()
+            "系统代理已在外部修改，已保留外部设置".into()
         } else {
             String::new()
         };
@@ -811,6 +843,7 @@ impl State {
         }
         self.active = Some(Active {
             landing_ip,
+            #[cfg(windows)]
             id: uuid::Uuid::new_v4(),
             ipv6,
             sample: startup::begin(plan.port),
@@ -855,9 +888,13 @@ impl State {
                 storage::save(&dir.join(storage::PLAN), &plan)
             });
         if let Err(e) = result {
+            #[cfg(windows)]
+            let provider_switch = crate::codex::busy(app);
+            #[cfg(target_os = "macos")]
+            let provider_switch = false;
             let rollback = previous
                 .as_ref()
-                .filter(|(old, _, _)| !exiting(app) && (!old.tun || crate::codex::busy(app)));
+                .filter(|(old, _, _)| !exiting(app) && (!old.tun || provider_switch));
             self.stop_for(dir, rollback.map(|(old, _, _)| old))?;
             if let Some((old, old_cfg, ip)) =
                 previous.filter(|(old, _, _)| !exiting(app) && !old.tun)
@@ -901,6 +938,7 @@ impl State {
             "baseRules" => plan.base_rules.clone_from(&edit.base_rules),
             "apps" => {
                 plan.apps.clone_from(&edit.apps);
+                #[cfg(windows)]
                 if plan.codex_isp || plan.codex_api {
                     set_codex_mode(plan, plan.codex_isp);
                 }
@@ -990,6 +1028,7 @@ impl State {
         let Some(plan) = self.preference.plan(&self.plan) else {
             return Ok(());
         };
+        #[cfg(windows)]
         if crate::codex::busy(app) {
             return Err("Codex 正在切换，未自动更改代理".into());
         }
@@ -1032,6 +1071,7 @@ pub fn handle(
             "startupError":state.startup_error,"google":state.active.as_ref().and_then(|a|a.sample.get())}),
         );
     }
+    #[cfg(windows)]
     if !matches!(
         action,
         "view" | "status" | "folder" | "subscriptions" | "landingList"
@@ -1045,6 +1085,7 @@ pub fn handle(
     if state.starting && !matches!(action, "view" | "status" | "disableStartup") {
         return Err("sing-box 正在自动连接，请稍后再操作".into());
     }
+    #[cfg(windows)]
     if state.active.as_ref().is_some_and(|a| a.plan.codex_isp)
         && action == "stop"
         && !crate::codex::in_company_mode()
@@ -1128,14 +1169,29 @@ pub fn handle(
         "subscriptions" => return Ok(subscriptions::list(state.source.as_ref().ok_or(NO_SOURCE)?)),
         "folder" => {
             fs::create_dir_all(&dir).map_err(|_| DIR)?;
-            let win = std::env::var_os("SystemRoot").ok_or(DIR)?;
-            Command::new(PathBuf::from(win).join("explorer.exe"))
-                .arg(&dir)
-                .spawn()
-                .map_err(|_| DIR)?;
+            #[cfg(windows)]
+            let browser =
+                PathBuf::from(std::env::var_os("SystemRoot").ok_or(DIR)?).join("explorer.exe");
+            #[cfg(target_os = "macos")]
+            let browser = "/usr/bin/open";
+            Command::new(browser).arg(&dir).spawn().map_err(|_| DIR)?;
         }
         "import" | "choose" | "reload" if state.active.is_some() => return Err(OFF.into()),
         "import" | "choose" => {
+            #[cfg(target_os = "macos")]
+            let origin = if action == "choose" {
+                let access = app.state::<BindingAccess>();
+                let _lock = access.0.try_lock().map_err(|_| BUSY)?;
+                let Some(path) = bindings::choose_folder()? else {
+                    let mut view = state.view("已取消选择，配置未变更".into());
+                    view["cancelled"] = json!(true);
+                    return Ok(view);
+                };
+                path
+            } else {
+                system::source().ok_or("请选择本机配置目录")?
+            };
+            #[cfg(windows)]
             let origin = if action == "choose" {
                 let access = app.state::<BindingAccess>();
                 let _lock = access.0.try_lock().map_err(|_| BUSY)?;
@@ -1160,8 +1216,16 @@ pub fn handle(
             } else {
                 system::source().ok_or("未找到运行中的 v2rayN，请手动选择原程序")?
             };
-            let source = storage::prepare(&origin, &dir)?;
-            let defaults = storage::initial(&source)?;
+            #[cfg(windows)]
+            let (source, defaults) = {
+                let source = storage::prepare(&origin, &dir)?;
+                let defaults = storage::initial(&source)?;
+                (source, defaults)
+            };
+            #[cfg(target_os = "macos")]
+            let (source, mut defaults) = storage::migrate(&origin, &dir)?;
+            #[cfg(target_os = "macos")]
+            system::normalize(&mut defaults)?;
             let config = compile(&source, &defaults)?;
             runtime::check(&storage::exe(&dir), &config)?;
             storage::commit(&dir, &source, &defaults)?;
@@ -1245,12 +1309,14 @@ pub fn handle(
             // A stale settings draft cannot cancel the independent switch.
             plan.isp_bypass = state.plan.isp_bypass;
             system::normalize(&mut plan)?;
+            #[cfg(windows)]
             if action != "check"
                 && state.plan.codex_api
                 && (!plan.codex_api || !plan.tun || plan.port != state.plan.port)
             {
                 return Err("公司 API 模式下请保留应用 TUN 和命令行使用的普通代理端口。如已切换模式，请刷新方案".into());
             }
+            #[cfg(windows)]
             if action != "check"
                 && (state.plan.codex_isp || state.active.as_ref().is_some_and(|a| a.plan.codex_isp))
                 && (!plan.codex_isp || !plan.tun || plan.isp_port != state.plan.isp_port)
@@ -1258,6 +1324,7 @@ pub fn handle(
             {
                 return Err("请先切回公司 API，再解除 Codex 专用分流或更改固定 ISP 端口".into());
             }
+            #[cfg(windows)]
             if plan.codex_isp || plan.codex_api {
                 let sub = plan.codex_isp;
                 set_codex_mode(&mut plan, sub);
@@ -1283,6 +1350,7 @@ pub fn handle(
                         if action == "apply" {
                             return Err("当前内核无法直接应用这些设置，请刷新状态".into());
                         }
+                        #[cfg(windows)]
                         if state.active.as_ref().is_some_and(|a| a.plan.codex_isp)
                             && !crate::codex::in_company_mode()
                         {
@@ -1380,20 +1448,23 @@ pub fn monitor(app: AppHandle) {
             }
         }
         // A standalone UAC prompt must not block proxy recovery or hold the controller lock.
-        let startup_app = app.clone();
-        thread::spawn(move || {
-            if exiting(&startup_app) {
-                return;
-            }
-            if let Err(warning) = super::ipv6::reconcile_on_open(auto_plan == Some(true)) {
-                let controller = startup_app.state::<Controller>();
-                if let Ok(mut state) = controller.0.lock() {
-                    if state.notice.is_empty() {
-                        state.notice = warning.into();
-                    }
-                };
-            }
-        });
+        #[cfg(windows)]
+        {
+            let startup_app = app.clone();
+            thread::spawn(move || {
+                if exiting(&startup_app) {
+                    return;
+                }
+                if let Err(warning) = super::ipv6::reconcile_on_open(auto_plan == Some(true)) {
+                    let controller = startup_app.state::<Controller>();
+                    if let Ok(mut state) = controller.0.lock() {
+                        if state.notice.is_empty() {
+                            state.notice = warning.into();
+                        }
+                    };
+                }
+            });
+        }
         loop {
             thread::sleep(Duration::from_secs(2));
             if let Ok(mut state) = c.0.try_lock() {
@@ -1414,7 +1485,7 @@ pub fn shutdown(app: &AppHandle) -> Result<(), &'static str> {
         .map_err(|_| "尚未完成代理清理")
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     #[test]

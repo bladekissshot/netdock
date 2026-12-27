@@ -1,3 +1,4 @@
+import { macOS, credentialStore, tray } from './platform'
 import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { LockKeyhole, RefreshCw } from 'lucide-react'
@@ -158,7 +159,7 @@ export function OpenConnect({ record, logs, session, phase, reachability }: {
     </div>}
     {managed && disconnecting === session && <div className="oc-confirm"><p>断开 VPN 将中断依赖公司网络的服务。确定继续？</p>
       <button className="secondary" onClick={() => setDisconnecting(null)}>取消</button><button className="secondary danger" onClick={stop}>确认断开</button></div>}
-    {state?.instance === 'cli' && !connected && <p>{managed ? '关闭窗口只收起到托盘。彻底退出 NetDock 会先断开这条托管连接。' : '当前连接不受新版后台控制。若旧终端仍在运行，请保留它，关闭可能断网。'}</p>}
+    {state?.instance === 'cli' && !connected && <p>{managed ? '关闭窗口只收起到' + tray + '。彻底退出 NetDock 会先断开这条托管连接。' : '外部连接仅供查看。请保留原客户端或终端。'}</p>}
     {error ? <p role="alert">{error}</p> : managed && stopNotice ? <p role="status">{stopNotice}</p> : !connected && state?.notice && <p role="status">{state.notice}</p>}
   </>
   return <div className="oc">
@@ -166,9 +167,13 @@ export function OpenConnect({ record, logs, session, phase, reachability }: {
     {state && <>
       <Checklist state={state}/>
       {state.installationError && <div className="oc-setup">
+        {macOS ? <>
+          <h3>检查 Homebrew 安装</h3>
+          <p>确认 /opt/homebrew 或 /usr/local 下有 bin/openconnect 和 etc/vpnc/vpnc-script，再点刷新。</p>
+        </> : <>
         <h3>先安装独立 CLI，保留现有 GUI</h3>
         <p>使用单位认可的 Windows x64 安装包，默认目录为 <code>C:\Program Files\OpenConnect</code>。不要覆盖 GUI，也不要只复制单个程序。</p>
-        <p>完成后点右上角刷新。确认运行库、Wintun 和网络脚本齐全，再保存网关与凭据。保存不会连接。</p>
+        <p>完成后点右上角刷新。确认运行库、Wintun 和网络脚本齐全，再保存网关与凭据。保存不会连接。</p></>}
         {step?.stage !== 'install' && <p role="alert">{state.installationError}</p>}
       </div>}
       {state.plan && !editing && <div className="section-block">
@@ -177,7 +182,7 @@ export function OpenConnect({ record, logs, session, phase, reachability }: {
         <div className="row"><b>HTTPS 网关</b><span className="oc-target">{state.plan.target}</span></div>
         {state.plan.group && <div className="row">登录组<span>{state.plan.group}</span></div>}
         <div className="row">用户名<span className="oc-target">{state.username}</span></div>
-        <div className="row">登录凭据<span>{state.plan.options.remember ? '静态密码已存入 Windows 凭据管理器' : '每次交互输入，不保存密码'}</span></div>
+        <div className="row">登录凭据<span>{state.plan.options.remember ? '静态密码已存入' + credentialStore : '每次交互输入，不保存密码'}</span></div>
         <div className="row">动态码<span>按网关提示验证，不保存</span></div>
         <div className="row">网络参数<span>重连 {state.plan.options.reconnectSeconds} 秒 · {state.plan.options.disableUdp ? '禁用 UDP' : '允许 UDP'}</span></div>
         <div className="oc-policy">
@@ -190,7 +195,7 @@ export function OpenConnect({ record, logs, session, phase, reachability }: {
               if (id === 'maintain') setNextPolicy(id)
               else void request({ action: 'policy', policy: id })
             }}>{policies[id]}</button>)}</div>
-          {nextPolicy && <div className="oc-confirm"><p>启用后，若无外部实例会尝试连接，可能弹出 Windows 授权。确定保持连接？</p>
+          {nextPolicy && <div className="oc-confirm"><p>启用后，若无外部实例会尝试连接，可能弹出 管理员授权。确定保持连接？</p>
             <button className="secondary" onClick={() => setNextPolicy(null)}>取消</button><button className="primary" disabled={busy || transitioning} onClick={() => request({ action: 'policy', policy: nextPolicy })}>确认启用</button></div>}
           <p>{state.plan.options.remember ? '启动一次只在下次打开时尝试。保持连接仅在已建立的隧道因网络异常退出后有限重试，遇到认证问题会暂停。' : '启用启动连接或保持连接前，需先授权保存静态密码。'}</p>
           <p>手动断开会暂停本次自动操作，彻底退出再启动时按已保存策略执行。选择手动不会断开已有连接。外部连接不托管、不补连。</p>
@@ -207,8 +212,8 @@ export function OpenConnect({ record, logs, session, phase, reachability }: {
         save={value => request({ action: 'save', ...value })}
         cancel={state.plan ? () => { setEditing(false); setError('') } : undefined}/>}
       <div className="section-block"><h3><LockKeyhole size={16}/>安装与运行保护</h3>
-        <p>仅使用标准安装。CLI 变更后需重新核对来源并保存方案。首次切换请选择手动连接，确保可用原 GUI 恢复。</p>
-        <p>已有实例不会重复启动或接管。仅对新版后台托管的连接提供断开按钮。确认 CLI 已退出后再恢复原 GUI。</p>
+        <p>仅使用标准安装。CLI 变更后需重新核对来源并保存方案。首次切换请选择手动连接。</p>
+        <p>已有实例不会重复启动或接管。仅对新版后台托管的连接提供断开按钮。</p>
         <CliRelease/>
       </div>
     </>}

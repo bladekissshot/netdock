@@ -79,7 +79,7 @@ struct Change {
 #[derive(Default)]
 pub struct Changes(Vec<Change>);
 impl Changes {
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn planned(&self, path: &Path) -> Option<&[u8]> {
         self.0
             .iter()
@@ -185,11 +185,21 @@ impl Changes {
 }
 
 #[cfg(test)]
+pub(crate) fn test_dir() -> tempfile::TempDir {
+    // macOS TMPDIR starts at /var, a symlink to /private/var. Keep the
+    // same no-symlink checks as the real Application Support directory.
+    #[cfg(target_os = "macos")]
+    return tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    #[cfg(windows)]
+    tempfile::tempdir().unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn rollback_and_conflict_protection() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::migration::files::test_dir();
         let a = d.path().join("existing");
         let b = d.path().join("new");
         fs::write(&a, "old").unwrap();

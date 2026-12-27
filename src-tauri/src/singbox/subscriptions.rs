@@ -12,13 +12,17 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
-    ffi::OsString,
     io::{Read, Write},
-    os::windows::{ffi::OsStringExt, process::CommandExt},
-    path::PathBuf,
     process::{Command, Stdio},
 };
+#[cfg(windows)]
+use std::{
+    ffi::OsString,
+    os::windows::{ffi::OsStringExt, process::CommandExt},
+    path::PathBuf,
+};
 use tauri::Url;
+#[cfg(windows)]
 use windows_sys::Win32::System::{
     SystemInformation::GetSystemDirectoryW, Threading::CREATE_NO_WINDOW,
 };
@@ -245,14 +249,21 @@ fn curl_input(group: &Value) -> Decode<Zeroizing<String>> {
 
 fn download(group: &Value) -> Decode<Zeroizing<Vec<u8>>> {
     let input = curl_input(group)?;
-    let mut path = [0u16; 1024];
-    let count = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
-    if count == 0 || count >= path.len() {
-        return Err("无法定位 Windows 系统目录");
-    }
-    let curl = PathBuf::from(OsString::from_wide(&path[..count])).join("curl.exe");
-    let mut child = Command::new(curl)
-        .creation_flags(CREATE_NO_WINDOW)
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut path = [0u16; 1024];
+        let count = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+        if count == 0 || count >= path.len() {
+            return Err("无法定位 Windows 系统目录");
+        }
+        let curl = PathBuf::from(OsString::from_wide(&path[..count])).join("curl.exe");
+        let mut cmd = Command::new(curl);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("/usr/bin/curl");
+    let mut child = cmd
         .args([
             "-q",
             "--silent",
@@ -274,7 +285,7 @@ fn download(group: &Value) -> Decode<Zeroizing<Vec<u8>>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| "无法启动 Windows 系统 curl")?;
+        .map_err(|_| "无法启动系统 curl")?;
     let mut data = Zeroizing::new(Vec::new());
     let write = child
         .stdin

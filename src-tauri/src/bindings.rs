@@ -135,3 +135,59 @@ mod platform {
 
 #[cfg(windows)]
 pub(crate) use platform::{check_local_dir, check_local_file, choose_file};
+
+#[cfg(target_os = "macos")]
+mod apple {
+    use std::{
+        ffi::{c_char, CStr, CString},
+        path::{Path, PathBuf},
+    };
+    unsafe extern "C" {
+        fn nd_dialog(kind: i32, title: *const c_char) -> *mut c_char;
+        fn nd_local(path: *const c_char) -> bool;
+    }
+
+    fn dialog(kind: i32, title: &str) -> Result<Option<String>, &'static str> {
+        let title = CString::new(title).map_err(|_| "标题无效")?;
+        // The native dialog returns a strdup allocation, or null on cancel.
+        unsafe {
+            let ptr = nd_dialog(kind, title.as_ptr());
+            if ptr.is_null() {
+                return Ok(None);
+            }
+            let raw = CStr::from_ptr(ptr);
+            let value = raw.to_str().map(str::to_owned).map_err(|_| "文本编码无效");
+            use zeroize::Zeroize;
+            std::slice::from_raw_parts_mut(ptr.cast::<u8>(), raw.to_bytes().len()).zeroize();
+            libc::free(ptr.cast());
+            value.map(Some)
+        }
+    }
+    pub(crate) fn password(title: &str) -> Result<String, &'static str> {
+        dialog(0, title)?.ok_or("已取消密码输入")
+    }
+    pub(crate) fn choose_file(
+        _: &tauri::AppHandle,
+        title: &str,
+        _: &str,
+    ) -> Result<Option<PathBuf>, &'static str> {
+        Ok(dialog(1, title)?.map(PathBuf::from))
+    }
+    pub(crate) fn choose_folder() -> Result<Option<PathBuf>, &'static str> {
+        Ok(dialog(2, "选择 NetDock singbox 或 v2rayN 数据目录")?.map(PathBuf::from))
+    }
+    pub(crate) fn check_local_file(path: &Path) -> Result<(), &'static str> {
+        const ERROR: &str = "请选择可读的本地文件，不能使用链接或网络目录";
+        if !path.is_absolute() || !path.is_file() || path.canonicalize().map_err(|_| ERROR)? != path
+        {
+            return Err(ERROR);
+        }
+        let raw = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| ERROR)?;
+        if !unsafe { nd_local(raw.as_ptr()) } {
+            return Err(ERROR);
+        }
+        Ok(())
+    }
+}
+#[cfg(target_os = "macos")]
+pub(crate) use apple::{check_local_file, choose_file, choose_folder, password};

@@ -1,7 +1,7 @@
-//! Windows reconciliation runs on the Rust side, including while the webview is hidden.
+//! Connection reconciliation runs on the Rust side, including while the webview is hidden.
 use super::{
-    channel, diagnostics::Event, dispatch, reconcile::Action, vault, windows, Controller, Instance,
-    Phase, Policy, Record, Result, BUSY, CHANGED,
+    channel, diagnostics::Event, dispatch, platform, reconcile::Action, vault, Controller,
+    Instance, Phase, Policy, Record, Result, BUSY, CHANGED,
 };
 use std::{
     fs,
@@ -52,7 +52,7 @@ fn drain(bus: &channel::Channel, id: u64, deadline: Instant) -> Result<()> {
     if bus.current() == Some(id) {
         bus.stop(&id.to_string())?;
     }
-    wait_for_stop(deadline, windows::host_present, windows::instance, || {
+    wait_for_stop(deadline, platform::host_present, platform::instance, || {
         bus.stop_failed(id)
     })?;
     bus.clear_stale(id);
@@ -86,15 +86,15 @@ fn preflight(dir: &Path, bus: &channel::Channel) -> Result<()> {
     recover(
         dir,
         bus.current(),
-        windows::host_present,
+        platform::host_present,
         |id| {
             bus.revoke(id);
             drain(bus, id, Instant::now() + STOP_TIMEOUT)
         },
-        || windows::instance() == Instance::Idle && crate::network::vpn_active() != Some(false),
+        || platform::instance() == Instance::Idle && crate::network::vpn_active() != Some(false),
         |event| bus.push(event),
     )?;
-    if bus.current().is_some() || windows::host_present()? {
+    if bus.current().is_some() || platform::host_present()? {
         return Err(BUSY);
     }
     Ok(())
@@ -133,7 +133,7 @@ pub(super) fn launch(
     interactive: bool,
 ) -> Result<()> {
     let bus = channel::open()?;
-    if state.exiting.load(SeqCst) || bus.current().is_some() || windows::host_present()? {
+    if state.exiting.load(SeqCst) || bus.current().is_some() || platform::host_present()? {
         return Err(BUSY);
     }
     let dir = directory(app)?;
@@ -145,7 +145,7 @@ pub(super) fn launch(
     let result = if state.exiting.load(SeqCst) {
         Err(BUSY)
     } else {
-        windows::request_launch(record, interactive, id)
+        platform::request_launch(record, interactive, id)
     };
     let mut runtime = state.runtime.lock().map_err(|_| BUSY_STATE)?;
     if result.is_ok() && bus.current() == Some(id) && !state.exiting.load(SeqCst) {
@@ -155,7 +155,7 @@ pub(super) fn launch(
     bus.revoke(id);
     bus.push(Event::Blocked);
     runtime.block();
-    if !windows::host_present()? {
+    if !platform::host_present()? {
         bus.clear_stale(id);
         clear(&dir)?;
     }
@@ -172,7 +172,7 @@ pub fn disconnect(state: &Controller, session: &str) -> Result<()> {
     let id = runtime.owned.ok_or(CHANGED)?;
     if session != id.to_string()
         || bus.current() != Some(id)
-        || windows::instance() != Instance::Cli
+        || platform::instance() != Instance::Cli
     {
         return Err(CHANGED);
     }
@@ -195,7 +195,7 @@ fn tick(app: &AppHandle, state: &Controller, bus: &'static channel::Channel) -> 
         return Ok(());
     }
     let mut runtime = state.runtime.lock().map_err(|_| BUSY_STATE)?;
-    let (actual, pid) = windows::observation();
+    let (actual, pid) = platform::observation();
     let session = bus.current();
     state
         .reachability
@@ -203,7 +203,7 @@ fn tick(app: &AppHandle, state: &Controller, bus: &'static channel::Channel) -> 
     let owned = runtime.owned;
     let before = runtime.phase;
     if let Some(id) = owned {
-        if windows::host_present()? {
+        if platform::host_present()? {
             if bus.stop_failed(id) {
                 runtime.phase = Phase::StopFailed;
             }
@@ -220,7 +220,7 @@ fn tick(app: &AppHandle, state: &Controller, bus: &'static channel::Channel) -> 
         *notice = None;
     } else if let Some(pending_id) = previous(&directory(app)?)? {
         // Recover a supervisor that finished after an earlier timeout.
-        if windows::host_present()? {
+        if platform::host_present()? {
             return Ok(());
         }
         if session == Some(pending_id) {
@@ -255,11 +255,11 @@ fn tick(app: &AppHandle, state: &Controller, bus: &'static channel::Channel) -> 
     *notice = dispatch(
         Some(&saved),
         true,
-        windows::running,
-        windows::fingerprint,
+        platform::running,
+        platform::fingerprint,
         |r| launch(app, state, r, false),
     )?;
-    windows::minimize_if_requested(app, Some(&saved));
+    super::controller::minimize_if_requested(app, Some(&saved));
     Ok(())
 }
 
@@ -349,7 +349,7 @@ pub fn shutdown(app: &AppHandle) -> Result<()> {
             Some(id) => Some(id),
             None => previous(&dir)?.filter(|&id| id != 0 && id == state.launch.load(SeqCst)),
         } {
-            if owned == Some(id) || bus.current() == Some(id) || windows::host_present()? {
+            if owned == Some(id) || bus.current() == Some(id) || platform::host_present()? {
                 if bus.current().is_some_and(|current| current != id) {
                     return Err(STOP_ERROR);
                 }

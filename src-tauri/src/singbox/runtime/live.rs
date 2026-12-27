@@ -21,18 +21,25 @@ fn tag(set: &Value) -> Result<&str, String> {
         .ok_or_else(|| INVALID.into())
 }
 
+#[cfg(windows)]
 pub(super) fn validate(exe: &Path, set: &Value) -> Result<(), String> {
+    let root = exe.parent().and_then(Path::parent).ok_or(INVALID)?;
+    if exe != root.join("core/sing-box.exe") {
+        return Err(INVALID.into());
+    }
+    validate_at(root, set)
+}
+
+pub(super) fn validate_at(root: &Path, set: &Value) -> Result<(), String> {
     let name = tag(set)?;
     let file = Path::new(set["path"].as_str().ok_or(INVALID)?);
-    let root = exe.parent().and_then(Path::parent).ok_or(INVALID)?;
     let dir = file
         .parent()
         .and_then(Path::file_name)
         .and_then(|s| s.to_str())
         .ok_or(INVALID)?;
     let id = Uuid::parse_str(dir.strip_prefix("live-").ok_or(INVALID)?).map_err(|_| INVALID)?;
-    if exe != root.join("core/sing-box.exe")
-        || file != root.join(format!("live-{id}")).join(format!("{name}.json"))
+    if file != root.join(format!("live-{id}")).join(format!("{name}.json"))
         || set != &json!({"type":"local","tag":name,"format":"source","path":file})
     {
         return Err(INVALID.into());
@@ -144,8 +151,7 @@ mod tests {
 
     #[test]
     fn failed_plan_save_restores_rules_and_session_cleans_up() {
-        let root = std::env::temp_dir();
-        let exe = root.join("core/sing-box.exe");
+        let root = std::env::temp_dir().canonicalize().unwrap();
         let mut current = json!({"route":{"rule_set":[
             {"type":"inline","tag":"nd-live-a","rules":[{"domain":["one.invalid"]}]},
             {"type":"inline","tag":"nd-live-b","rules":[{"domain":["two.invalid"]}]}
@@ -155,11 +161,11 @@ mod tests {
         let session = Session::prepare(&root, &mut running).unwrap();
         let file = &session.files[0];
         let mut set = running["route"]["rule_set"][0].clone();
-        validate(&exe, &set).unwrap();
+        validate_at(&root, &set).unwrap();
         set["path"] = json!(root.join("plan.json"));
-        assert!(validate(&exe, &set).is_err());
+        assert!(validate_at(&root, &set).is_err());
         set["path"] = json!(&session.files[1]);
-        assert!(validate(&exe, &set).is_err());
+        assert!(validate_at(&root, &set).is_err());
         let old = fs::read(file).unwrap();
         let mut next = current.clone();
         next["route"]["rule_set"][0]["rules"][0]["domain"] = json!(["new.invalid"]);

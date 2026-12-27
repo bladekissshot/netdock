@@ -3,7 +3,13 @@
 use super::Plan;
 use serde_json::{json, Value};
 
+#[cfg(target_os = "macos")]
+pub(super) const CLIENT: &str = r"(?i)(^|/)(steam_osx|steamwebhelper|Steam Helper( \([a-z]+\))?)$";
+#[cfg(target_os = "macos")]
+const SERVICE: &str = r"(?i)(^|/)com\.valvesoftware\.steam\.ipcserver$";
+#[cfg(windows)]
 pub(super) const CLIENT: &str = r"(?i)(^|[\\/])steam(webhelper)?\.exe$";
+#[cfg(windows)]
 const SERVICE: &str = r"(?i)(^|[\\/])steamservice\.exe$";
 
 // Positive matches only. No wildcard for Steam's parent domains, shared
@@ -59,11 +65,7 @@ const DOWNLOAD: &[&str] = &[
 const INVALID: &str = "无法安装 Steam 下载直连规则";
 
 pub(super) fn install(cfg: &mut Value, plan: &Plan) -> Result<(), String> {
-    let local = cfg["dns"]["servers"]
-        .as_array()
-        .ok_or(INVALID)?
-        .iter()
-        .find(|s| s["type"] == "https" && s.get("detour").is_none())
+    let local = super::import::direct_resolver(cfg)
         .and_then(|s| s["tag"].as_str())
         .ok_or(INVALID)?
         .to_owned();
@@ -129,9 +131,20 @@ mod tests {
     fn only_steam_client_binaries_and_specific_hosts_can_use_proxy() {
         let client = Regex::new(CLIENT).unwrap();
         let service = Regex::new(SERVICE).unwrap();
-        assert!(client.is_match(r"D:\steam\Steam.exe"));
-        assert!(client.is_match(r"D:\steam\bin\cef\cef.win64\steamwebhelper.exe"));
-        assert!(service.is_match(r"C:\Program Files (x86)\Common Files\Steam\SteamService.exe"));
+        #[cfg(windows)]
+        {
+            assert!(client.is_match(r"D:\steam\Steam.exe"));
+            assert!(client.is_match(r"D:\steam\bin\cef\cef.win64\steamwebhelper.exe"));
+            assert!(service.is_match(r"C:\Program Files (x86)\Common Files\Steam\SteamService.exe"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(client.is_match("/Applications/Steam.app/Contents/MacOS/steam_osx"));
+            assert!(client.is_match("/Steam Helper.app/Contents/MacOS/Steam Helper (Renderer)"));
+            assert!(service
+                .is_match("/Library/PrivilegedHelperTools/com.valvesoftware.steam.ipcserver"));
+            assert!(!client.is_match("/steamapps/common/Game.app/Contents/MacOS/Game"));
+        }
         for name in [
             "steamservice.exe",
             "othersteam.exe",

@@ -251,7 +251,7 @@ mod tests {
     use super::*;
     #[test]
     fn only_selected_provider_and_local_catalog() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::migration::files::test_dir();
         let src = d.path().join("from");
         let dest = d.path().join("to");
         std::fs::create_dir(&src).unwrap();

@@ -111,7 +111,10 @@ pub(super) fn forget() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn prompt(owner: HWND, target: &str, user: &str) -> Result<Account> {
+pub(super) fn prompt(app: &tauri::AppHandle, target: &str, user: &str) -> Result<Account> {
+    use tauri::Manager;
+    let window = app.get_webview_window("main").ok_or(ERROR)?;
+    let owner = window.hwnd().map_err(|_| ERROR)?.0;
     ask(
         owner,
         target,

@@ -186,3 +186,23 @@ mod tests {
         assert_eq!((reappeared[0].rx_bps, reappeared[0].tx_bps), (None, None));
     }
 }
+
+// macOS keeps link-local utun interfaces for system services even without a VPN.
+#[cfg(target_os = "macos")]
+pub(crate) fn vpn_active() -> Option<bool> {
+    let output = std::process::Command::new("/usr/sbin/netstat")
+        .args(["-rn", "-f", "inet"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let routes = std::str::from_utf8(&output.stdout).ok()?;
+    if !routes.contains("Destination") {
+        return None;
+    }
+    Some(routes.lines().any(|line| {
+        line.split_whitespace()
+            .any(|v| v.starts_with("utun") || v.starts_with("ppp"))
+    }))
+}

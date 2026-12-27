@@ -1,16 +1,13 @@
 //! V1 has fixed KDF parameters. Authenticate the whole stream before decompression.
 //! Names are logical keys only. The importer constructs every destination itself.
 use super::Result;
-use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
-use ring::{
-    aead, pbkdf2,
-    rand::{SecureRandom, SystemRandom},
-};
-use std::{
-    collections::BTreeMap,
-    io::{Read, Write},
-    num::NonZeroU32,
-};
+use flate2::read::ZlibDecoder;
+#[cfg(any(windows, test))]
+use flate2::{write::ZlibEncoder, Compression};
+#[cfg(any(windows, test))]
+use ring::rand::{SecureRandom, SystemRandom};
+use ring::{aead, pbkdf2};
+use std::{collections::BTreeMap, io::Read, num::NonZeroU32};
 use zeroize::Zeroizing;
 
 pub type Bytes = Zeroizing<Vec<u8>>;
@@ -37,7 +34,9 @@ fn key(password: &str, header: &[u8]) -> Result<(aead::LessSafeKey, aead::Nonce)
     Ok((aead::LessSafeKey::new(key), nonce))
 }
 
-pub fn seal(entries: &Entries, password: &str, out: &mut impl Write) -> Result<()> {
+#[cfg(any(windows, test))]
+pub fn seal(entries: &Entries, password: &str, out: &mut impl std::io::Write) -> Result<()> {
+    use std::io::Write;
     if entries.is_empty() {
         return Err("没有找到所选的已保存配置".into());
     }

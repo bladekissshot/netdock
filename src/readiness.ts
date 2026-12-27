@@ -33,5 +33,5 @@ export function readiness(s: ConnectionState, reachability: Reachability = 'unkn
   if (!s.plan || !s.revision) return { stage: 'configure', label: '设置连接方案', hint: '先保存方案，不会发起连接。首次切换建议使用交互登录。' }
   if (!s.pinned) return { stage: 'configure', label: '程序校验未通过', hint: '请先确认 CLI 的来源和版本，再重新保存连接方案。' }
   if (s.instance !== 'idle') return { stage: 'blocked', label: '外部 GUI 正在运行', hint: '已保护现有连接。仅在准备好回退后，从托盘退出 GUI 再手动连接。' }
-  return { stage: 'ready', label: '可以发起连接', hint: '需要动态码时选交互登录，按 Windows 安全窗口提示验证。' }
+  return { stage: 'ready', label: '可以发起连接', hint: '需要动态码时选交互登录，按系统安全窗口提示验证。' }
 }

@@ -1,15 +1,15 @@
 //! A single NetDock-owned connection plan. No import of GUI secrets or sessions.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod background;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod channel;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod console;
 pub mod diagnostics;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod lifecycle;
 mod options;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod reachability;
 mod reconcile;
 use options::{gateway, Options};
@@ -18,6 +18,17 @@ use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use zeroize::Zeroize;
 
+#[cfg(any(windows, target_os = "macos"))]
+mod controller;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+#[cfg(target_os = "macos")]
+#[path = "oc/keychain.rs"]
+mod vault;
+#[cfg(target_os = "macos")]
+use macos as platform;
+#[cfg(windows)]
+use windows as platform;
 #[cfg(windows)]
 mod vault;
 #[cfg(windows)]
@@ -123,7 +134,7 @@ impl Record {
         if !interactive && !self.plan.options.remember {
             return Err("请使用交互登录");
         }
-        // Both modes use pipes. Interactive mode asks the user in Windows secure UI,
+        // Both modes use pipes. Interactive mode asks the user in native secure UI,
         // without ever falling back to console I/O or interactive certificate trust.
         args.extend(["--non-inter".into(), "--passwd-on-stdin".into()]);
         args.push(format!("--user={}", account.username));
@@ -164,11 +175,11 @@ pub struct Controller {
     pub notice: Mutex<Option<&'static str>>,
     pub exiting: std::sync::atomic::AtomicBool,
     pub finished: std::sync::atomic::AtomicBool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     runtime: Mutex<reconcile::Reconciler>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     launch: std::sync::atomic::AtomicU64,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     reachability: reachability::Monitor,
 }
 
@@ -235,7 +246,7 @@ fn dispatch(
     Ok(Some("已提交连接请求，请以客户端认证和隧道状态为准"))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn output(clear: bool) -> Result<Vec<console::Line>> {
     if tauri::is_dev() {
         return Ok(Vec::new());
@@ -247,8 +258,13 @@ pub fn output(clear: bool) -> Result<Vec<console::Line>> {
     Ok(output.lines())
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn permitted(id: u64) -> bool {
+    channel::open().is_ok_and(|bus| bus.allowed(id))
+}
+
 pub fn report(controller: &Controller, clear: bool) -> Result<diagnostics::Report> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         if tauri::is_dev() {
             return Ok(diagnostics::Report::default());
@@ -275,35 +291,39 @@ pub fn report(controller: &Controller, clear: bool) -> Result<diagnostics::Repor
         }
         Ok(report)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (controller, clear);
         Ok(diagnostics::Report::default())
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use lifecycle::{disconnect, shutdown, startup};
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn disconnect(_: &Controller, _: &str) -> Result<()> {
     Err("此平台不支持托管连接")
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn shutdown(_: &tauri::AppHandle) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+pub use controller::handle;
+#[cfg(any(windows, target_os = "macos"))]
+pub use platform::instance;
 #[cfg(windows)]
-pub use windows::{handle, instance, worker};
+pub use windows::worker;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn instance() -> Instance {
     Instance::Unknown
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn handle(_: &tauri::AppHandle, _: Request) -> Result<View> {
-    Err("OpenConnect 适配目前仅支持 Windows")
+    Err("此平台暂不支持 OpenConnect 托管")
 }
 
 #[cfg(test)]

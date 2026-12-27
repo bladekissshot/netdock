@@ -8,6 +8,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "build:desktop": "tauri build --debug --no-bundle",
+    "build:mac": "tauri build --bundles app",
+    "postbuild:mac": "codesign --force --sign - src-tauri/target/release/bundle/macos/NetDock.app",
     "postbuild:desktop": "node scripts/publish-desktop.mjs",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "preview": "vite preview",

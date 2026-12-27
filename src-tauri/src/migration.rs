@@ -4,7 +4,9 @@ mod company;
 pub(crate) mod files;
 
 use crate::{singbox::migration as proxy, BindingAccess};
-use archive::{Entries, INVALID, LIMIT};
+#[cfg(windows)]
+use archive::Entries;
+use archive::{INVALID, LIMIT};
 use files::{read, Changes};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use std::path::Path;
@@ -12,6 +14,7 @@ use tauri::{AppHandle, Manager};
 use zeroize::Zeroizing;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
+#[cfg(windows)]
 const IO: &str = "无法保存迁移包，请使用本地磁盘上的新文件名";
 const MAC: bool = cfg!(target_os = "macos");
 
@@ -21,6 +24,7 @@ pub(crate) struct Options {
     export: bool,
     proxy: bool,
     codex: bool,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     mac_only: bool,
 }
 
@@ -139,8 +143,7 @@ fn import(
     {
         return Ok("已取消，未更改配置。".into());
     }
-    #[cfg(windows)]
-    app.state::<crate::codex::Controller>().migrate(|| {
+    let apply = || {
         if app
             .state::<crate::oc::Controller>()
             .exiting
@@ -162,14 +165,13 @@ fn import(
         } else {
             changes.commit(|| Ok(()))
         }
-    })?;
+    };
+    #[cfg(windows)]
+    app.state::<crate::codex::Controller>().migrate(apply)?;
     #[cfg(target_os = "macos")]
-    changes.commit(|| Ok(()))?;
+    apply()?;
     if MAC && has_proxy {
-        notes.push(format!(
-            "请用兼容的 sing-box 1.13.14 打开 {}",
-            dir.join("config.json").display()
-        ));
+        notes.push("已通过随包内核校验。请在 sing-box 面板核对端口和线路后手动启动。".into());
     }
     if has_api {
         notes.push(

@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 const FAILED: &str = "无法确认运行中内核的节点选择，请检查托管状态";
 const WAIT: Duration = Duration::from_secs(3);
+#[cfg(windows)]
 pub(super) const FRAME: usize = 23;
 
 pub(super) struct Controller {
@@ -43,6 +44,12 @@ impl Controller {
         listening(pid, [self.port; 2], false)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn attach(&mut self, pid: u32) {
+        self.pid = pid;
+    }
+
+    #[cfg(windows)]
     pub(super) fn ack(api: Option<&Self>, pid: u32) -> Zeroizing<[u8; FRAME]> {
         let mut ack = Zeroizing::new([0; FRAME]);
         ack[0] = 1;
@@ -54,6 +61,7 @@ impl Controller {
         ack
     }
 
+    #[cfg(windows)]
     pub(super) fn decode(ack: &[u8; FRAME]) -> Option<Self> {
         let pid = u32::from_le_bytes(ack[1..5].try_into().ok()?);
         if pid == 0 {

@@ -182,6 +182,9 @@ impl Options {
             }
             args.push(format!("--servercert={}", self.server_pin));
         }
+        if cfg!(target_os = "macos") && !self.system_id.is_empty() {
+            return Err("macOS 请使用本地客户端证书");
+        }
         if !self.system_id.is_empty() {
             if self.system_id.len() != 40
                 || !self.system_id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -225,7 +228,7 @@ impl Options {
             {
                 return Err("证书或密钥文件的格式或路径不正确");
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             crate::bindings::check_local_file(file)
                 .map_err(|_| "请检查证书和密钥是否为可访问的本地文件")?;
             args.push(format!("--{flag}={path}"));
@@ -271,6 +274,7 @@ mod tests {
         )));
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn system_identity_uses_matching_references_and_not_private_material() {
         let id = "ab".repeat(20);

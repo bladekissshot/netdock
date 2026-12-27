@@ -6,18 +6,23 @@ use super::{
 };
 use std::{
     io::{Read, Write},
-    os::windows::process::CommandExt,
-    path::Path,
-    process::{Child, Command, Stdio},
     sync::mpsc::{self, SyncSender},
     time::{Duration, Instant},
 };
+#[cfg(windows)]
+use std::{
+    os::windows::process::CommandExt,
+    path::Path,
+    process::{Child, Command, Stdio},
+};
+#[cfg(windows)]
 use windows_sys::Win32::System::{Console::*, Threading::CREATE_NO_WINDOW};
 use zeroize::Zeroizing;
 
 const FAILED: &str = "后台客户端启动失败";
 const INPUT_LIMIT: Duration = Duration::from_secs(90);
 
+#[cfg(windows)]
 fn hidden(exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
     cmd.creation_flags(CREATE_NO_WINDOW)
@@ -29,6 +34,7 @@ fn hidden(exe: &Path) -> Command {
 
 // There is no attach-to-existing-PID command. Only use the live Child returned by
 // our own spawn. Never send Ctrl+C to a shared console or an unrelated process.
+#[cfg(windows)]
 fn cancel(child: &mut Child) -> bool {
     if !matches!(child.try_wait(), Ok(None)) {
         return false;
@@ -52,6 +58,7 @@ fn cancel(child: &mut Child) -> bool {
 }
 
 // OpenConnect's Windows build converts redirected output to the console code page.
+#[cfg(windows)]
 fn decode(line: &[u8]) -> std::borrow::Cow<'_, str> {
     use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP, MB_ERR_INVALID_CHARS};
     if let Ok(text) = std::str::from_utf8(line) {
@@ -74,6 +81,16 @@ fn decode(line: &[u8]) -> std::borrow::Cow<'_, str> {
     } else {
         "[无法解码的输出]".into()
     }
+}
+
+#[cfg(target_os = "macos")]
+fn decode(line: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(line)
+}
+
+#[cfg(target_os = "macos")]
+fn cancel(child: &mut crate::macos::Host) -> bool {
+    child.signal()
 }
 
 fn drain(mut stream: impl Read, send: SyncSender<Event>, prompts: bool, output: impl Fn(&str)) {
@@ -122,14 +139,17 @@ fn drain(mut stream: impl Read, send: SyncSender<Event>, prompts: bool, output: 
 }
 
 pub fn run(
-    exe: &Path,
+    #[cfg(windows)] exe: &Path,
     record: Record,
     interactive: bool,
-    parent: &super::windows::Parent,
+    parent: &super::platform::Parent,
     launch_id: u64,
 ) -> Result<()> {
     let bus = channel::open()?;
+    #[cfg(windows)]
     let args = record.arguments(interactive)?;
+    #[cfg(target_os = "macos")]
+    let payload = super::macos::payload(&record)?;
     let account = record.validate_account()?;
     let mut password = Zeroizing::new(if interactive {
         String::new()
@@ -176,18 +196,22 @@ pub fn run(
     {
         let current = vault::load()?.ok_or(super::CHANGED)?;
         super::check_revision(Some(&current), Some(&revision))?;
-        if super::windows::fingerprint()? != current.fingerprint {
+        if super::platform::fingerprint()? != current.fingerprint {
             return Err(super::CHANGED);
         }
     }
-    super::require_idle(super::windows::running())?;
+    super::require_idle(super::platform::running())?;
     if !parent.alive() || !bus.allowed(launch_id) {
         return Err(FAILED);
     }
     // Do not propagate a launcher/test harness's inherited ignore-Ctrl+C attribute.
+    #[cfg(windows)]
     unsafe {
         SetConsoleCtrlHandler(None, 0);
     }
+    #[cfg(target_os = "macos")]
+    let mut child = crate::macos::Host::start(&payload, crate::macos::Job::OpenConnect(launch_id))?;
+    #[cfg(windows)]
     let mut child = hidden(exe)
         .current_dir(exe.parent().ok_or(FAILED)?)
         .args(args)
@@ -408,6 +432,7 @@ mod tests {
             [Event::Tls, Event::Challenge]
         );
     }
+    #[cfg(windows)]
     #[test]
     fn stop_signal_reaches_only_our_isolated_fixture() {
         const NAME: &str = "oc::background::tests::stop_signal_reaches_only_our_isolated_fixture";
@@ -460,6 +485,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn local_child_has_redirected_handles_and_no_visible_window() {
         const NAME: &str =

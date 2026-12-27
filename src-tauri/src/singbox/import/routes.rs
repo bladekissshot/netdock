@@ -251,10 +251,7 @@ pub(super) fn apply(
         }
     }
     let remote = &cfg["dns"]["final"];
-    let direct = array(&cfg["dns"]["servers"])?
-        .iter()
-        .find(|s| s["type"] == "https" && s.get("detour").is_none())
-        .ok_or(LAYOUT)?;
+    let direct = super::direct_resolver(cfg).ok_or(LAYOUT)?;
     let mut dns = Vec::new();
     for r in array(&cfg["dns"]["rules"])? {
         if let Some((_, _, _, new)) = replacements

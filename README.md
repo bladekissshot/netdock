@@ -3,6 +3,17 @@
 - **Skydive**。订阅模式下，Codex 安装包中的 `Skydive.exe`、`ChatGPT.exe --open-skydive` 入口和 `openai-skydive-taskbar.exe` 别名共用固定 ISP。切回公司 API 时不保留 Skydive 专用匹配，包内程序遵循普通 Proxy 策略。不会按文件名接管其他目录下的同名软件。
 用一个桌面窗口管理 OpenConnect CLI、sing-box、应用分流和接口流量。产品范围和验收目标见 [PRD.md](./PRD.md)。
 
+## macOS（Apple Silicon）
+
+在项目根目录执行 `npm ci` 和 `npm run build:mac`。产物位于 `src-tauri/target/release/bundle/macos/NetDock.app`，使用本机临时签名。构建会下载并校验官方 sing-box 1.13.14 darwin-arm64，随包内核标记的最低系统为 macOS 26。关闭窗口后可从菜单栏或 Dock 重新打开。
+
+- **OpenConnect** 使用 Homebrew 前缀 `/opt/homebrew` 或 `/usr/local` 下的 `bin/openconnect` 和 `etc/vpnc/vpnc-script`。已有外部 CLI 时只显示状态。新方案默认手动连接，使用本地证书文件。方案和可选的静态密码存入登录钥匙串。程序或网络脚本变更后需重新保存方案。内网探测配置可放在 `~/Library/Application Support/app.netdock.desktop/intranet.local.json`，格式见下文。
+- **sing-box** 在「应用中心 → sing-box → 选择配置目录」选择从 Windows 复制的 NetDock `singbox` 目录（含 `profile.json`、`plan.json` 和 `assets/`），或选择包含 `guiConfigs`、`binConfigs` 和 `bin/srss` 的 v2rayN 7.22.x 数据目录。导入会校验并重建本地规则库路径，清除 Windows 进程规则、专用策略和证书风险确认，默认关闭系统代理与 TUN。订阅和节点凭据以明文保存于 `~/Library/Application Support/app.netdock.desktop/singbox/`。
+- **应用分流** 可选择 `.app` 匹配包内进程，或填写进程名、绝对路径。启用 TUN 或发起托管 VPN 连接时会请求管理员授权。系统代理作用于当前 Wi-Fi 或以太网服务，遇到 PAC 或自动发现会停止接管。停止代理时仅在设置仍匹配托管记录时还原。
+- **实时设置** 在「路由规则」搜索、编辑和启停条件，在「节点」切换已载入的机场或 ISP 前置。变更应用于新连接。端口、TUN 和未载入的节点需要重启代理。打开「自动连接」后沿用上次保存的系统代理、路由模式和 TUN 设置。
+- **网络** 启动时读取 macOS 的 utun 和 ppp 分流路由，VPN 网段优先使用对应接口。可在 singbox 目录下的 oc-domains.local.json 补充公司域名后缀。启用 TUN 后可在「高级」选择 IPv6 自动检测、原生双栈或双栈域名仅用 IPv4。
+- **Codex** 在 Mac 上提供公开 CLI 版本查询。下文的公司 API 与订阅切换功能适用于 Windows。
+
 ## 当前进度
 
 - **本机监控**：Rust 每次按请求读取本机接口计数，界面每 2 秒请求一次，显示最近 60 秒趋势。首次采样没有速率基线，显示 `—`。接口使用本次运行内稳定的匿名编号，不显示原名或地址。关闭窗口隐藏到托盘，从托盘菜单显示或退出。
@@ -10,7 +21,7 @@
 
 ## 应用中心
 
-- 托管项为 OpenConnect、sing-box 和 Codex。v2rayN 仅作为首次导入来源。NetDock 不启动或停止外部代理客户端。
+- 两个平台都托管 OpenConnect 和 sing-box，Windows 还可托管 Codex。v2rayN 仅作为首次导入来源。NetDock 不启动或停止外部代理客户端。
 - 关联项为 Claude Code、Antigravity 和网易 UU。当前支持查询 Codex CLI 和 Claude Code 公开发行版。
 
 ## 换机迁移（Windows 导出，Windows 或 Mac 导入）
@@ -21,14 +32,9 @@
 
 **Windows**　导入代理前先停止目标机的托管代理。完整包包含固定版本的内核、DLL、引用的 SRS 规则库、订阅和手动节点、ISP 地址、端口及路由方案。导入会重写规则库和用户目录下的应用路径。请核对其他盘符、程序路径、端口、系统代理及 TUN 设置。自动连接、跳过证书校验的手动确认、Codex 专用分流授权需要在新机重新确认。公司 API 保存到 `CODEX_HOME/netdock/api.toml`，在 Codex 面板手动切换。已有启用中的第三方 API 时请先切回订阅或跳过 Codex。
 
-**macOS**　需在 Mac 上构建桌面版（安装 Node.js 24、Rust 和 Xcode 命令行工具后，在仓库运行 `npm ci` 和 `npm run tauri -- build --bundles app`）。导入代理后，使用本机 sing-box 1.13.14 加载生成的双入口配置。导入结果会显示路径，默认在 `~/Library/Application Support/app.netdock.desktop/singbox/config.json`。例如用以下命令校验和启动已安装的内核。
+**macOS**　先停止目标机的托管代理。导入保留所选代理链、网站分流和本地入口，跳过 Windows 内核和进程规则，关闭自动连接、TUN 和系统代理接管。NetDock 用随包 sing-box 校验导入的方案，可到「应用中心 → sing-box」核对端口、选择应用并手动启动。导入时另存的 `~/Library/Application Support/app.netdock.desktop/singbox/config.json` 是当时的双入口配置快照，后续面板编辑以 `profile.json` 和 `plan.json` 为准。
 
-```sh
-config="$HOME/Library/Application Support/app.netdock.desktop/singbox/config.json"
-sing-box check -c "$config" && sing-box run -c "$config"
-```
-
-Mac 导入保留所选代理链、网站分流和本地入口，跳过 Windows 可执行文件、进程规则、TUN 和系统代理接管。NetDock 在 Mac 上只生成配置，需自行启动代理并设置客户端。勾选 Codex 时，请先退出 Codex。确认导入会合并公司服务商和模型字段到本机 `config.toml`，保留项目、插件和工具设置。模型清单如有引用会迁移到 `netdock/models.json` 并重写路径。环境变量形式的密钥需要在新机另行设置。
+勾选 Codex 时，请先退出 Codex。确认导入会合并公司服务商和模型字段到本机 `config.toml`，保留项目、插件和工具设置。模型清单如有引用会迁移到 `netdock/models.json` 并重写路径。环境变量形式的密钥需要在新机另行设置。
 
 **数据范围**　不迁移 OpenConnect 方案、凭据、专用内网配置、证书文件、Codex 登录状态、聊天、日志或系统代理恢复记录。公司 API 优先取自当前配置，否则取 NetDock 的公司备份。迁移包使用压缩和 AES-256-GCM 加密，导出后回读校验。导入时先校验再确认，替换的文件在原目录保留 `原文件名.唯一编号.bak`，写入失败时尝试回滚。**本机配置与这些备份可能包含明文凭据**，不要提交、上传或分享。手动恢复前请退出相关程序，将同一编号的备份还原到各自原名。
 
@@ -132,7 +138,7 @@ NetDock 启动受管内核时预载候选线路。线路切换使用仅监听本
 
 ## 开发
 
-使用 Node.js 24、npm 和 rustup（工具链版本见 `rust-toolchain.toml`）。Windows 需要 WebView2、Visual Studio C++ 构建工具及 Windows SDK。其他平台的桌面行为尚未验证。
+使用 Node.js 24、npm 和 rustup（工具链版本见 `rust-toolchain.toml`）。Windows 需要 WebView2、Visual Studio C++ 构建工具及 Windows SDK。macOS 构建需要 Xcode Command Line Tools。
 
 ```sh
 npm ci
@@ -145,10 +151,13 @@ npm run tauri -- dev
 npm run build
 npm test
 cargo test --locked --manifest-path src-tauri/Cargo.toml
-npm run build:desktop
 ```
 
 Windows 试用版统一使用 `npm run build:desktop` 构建。成功后自动更新仓库根目录的 `netdock.exe`，双击即可运行，无需另起开发服务器。若旧版正在运行，请先从系统托盘退出 NetDock，再重新构建。
+
+在已配置 Windows GNU 交叉工具链的 Mac 上，运行 `CARGO_BUILD_TARGET=x86_64-pc-windows-gnu npm run build:desktop -- --target x86_64-pc-windows-gnu`。发布脚本将 `netdock.exe` 和 `WebView2Loader.dll` 放在仓库根目录，复制到 Windows 时两者需放在同一目录。
+
+macOS 在 Apple Silicon 上运行 `npm run build:mac`。单独运行 Rust 测试前可用 `node scripts/prepare-mac.mjs` 准备随包内核，再用 `cargo test --locked --manifest-path src-tauri/Cargo.toml --bin netdock -- --ignored mac_line_probe mac_loopback_switch` 检查本地监听端口的释放和节点切换。
 
 ## 代码入口
 

@@ -1,3 +1,4 @@
+import { macOS } from './platform'
 import { useEffect, useRef, useState } from 'react'
 import { Activity, ArrowUp, Check, ChevronRight, CircleAlert, FileCheck2, FolderOpen, Globe2, Import, Network, Play, Plus, RefreshCw, Search, ShieldAlert, Square, Trash2 } from 'lucide-react'
 import { box, chooseExe, changeLanding, type Action, type RuleAction, type BoxView, type Catalog, type Subscription, type Plan, type Target, type LandingAction, type LandingEdit } from './singbox'
@@ -24,7 +25,7 @@ function restartReason(view: BoxView, plan: Plan) {
   if (plan.port !== active.port || plan.ispPort !== active.ispPort) return '监听端口变更'
   if (plan.tun !== active.tun) return 'TUN 网卡变更'
   if (plan.codexApi !== active.codexApi || plan.codexIsp !== active.codexIsp) return 'Codex 接入策略变更'
-  if (plan.tun && plan.systemProxy && !view.wininet) return '需新增系统代理入口'
+  if (!macOS && plan.tun && plan.systemProxy && !view.wininet) return '需新增系统代理入口'
   if (view.missing?.node.includes(plan.node) || view.missing?.isp.includes(plan.isp)) return '所选线路新增或参数已变更'
   return ''
 }
@@ -74,7 +75,7 @@ function validation(plan: Plan) {
     return '请在高级设置中填写 1 至 65535 之间的端口。'
   if (plan.port === plan.ispPort) return '常规入口和 ISP 入口不能使用同一个端口。'
   if (plan.tun && !plan.apps.length) return '启用应用 TUN 时，至少需要添加一条进程规则。'
-  if (plan.apps.some(rule => !rule.path.trim())) return '请填写应用 TUN 中的空白进程，或删除该行。'
+  if (plan.apps.some(rule => !rule.path.trim())) return '请填写应用白名单中的空白进程，或删除该行。'
   if (plan.apps.some(rule => /(^|[\\/])steam(webhelper|service)?\.exe$/i.test(rule.path.trim())))
     return 'Steam 已内置分流。请删除重复的进程规则，保留下载直连。'
   if (plan.domains.some(rule => !rule.suffix.trim())) return '请填写域名分流中的空白域名，或删除该行。'
@@ -115,7 +116,7 @@ function Overview({draft, catalog, sites, update, open}:{
     ['isp','账号网站',draft.ispBypass ? '机场 Proxy' : '固定 ISP','ChatGPT、Gemini、漫画柜','rules'],
     ['proxy','普通外网','机场 Proxy',selected.normal,'nodes'],
     ['direct','中国大陆','直连','大陆域名和 IP','rules'],
-    ['office','公司网络','OpenConnect','跟随 OC 路由','settings'],
+    ['office','公司网络',macOS ? 'VPN' : 'OpenConnect',macOS ? '跟随 VPN 分流路由' : '跟随 OC 路由','settings'],
   ] as const
   return <div className="sb-overview">
     <div className="sb-row"><h3>浏览器分流</h3>
@@ -250,7 +251,7 @@ function AppRules({ draft, update, pick }: {draft: Plan; update: Update; pick: (
   return <div className="sb-editor">
     <div className="sb-row">
       <h3>应用进程 · {items.length}</h3>
-      <button className="link" onClick={pick}><FolderOpen size={15}/>选择 EXE</button>
+      <button className="link" onClick={pick}><FolderOpen size={15}/>{macOS ? '选择应用' : '选择 EXE'}</button>
       <button className="secondary" onClick={() => setEditing(items.length)}><Plus size={15}/>添加进程</button>
     </div>
     {editing !== undefined && <dialog ref={dialog} className="sb-dialog sb-rule-form" onCancel={()=>setEditing(undefined)}>
@@ -265,7 +266,7 @@ function AppRules({ draft, update, pick }: {draft: Plan; update: Update; pick: (
         update({apps})
         setEditing(undefined)
       }}>
-        <label>进程名或完整路径<input autoFocus required name="path" placeholder="example.exe" defaultValue={items[editing]?.path}/></label>
+        <label>进程名或完整路径<input autoFocus required name="path" placeholder={macOS ? '进程名、.app 或完整路径' : 'example.exe'} defaultValue={items[editing]?.path}/></label>
         <label>出站<select name="target" defaultValue={items[editing]?.target ?? 'normal'}>
           {Object.entries(targets).map(([id,name])=><option key={id} value={id}>{name}</option>)}
         </select></label>
@@ -289,6 +290,7 @@ function AppRules({ draft, update, pick }: {draft: Plan; update: Update; pick: (
       }}><ArrowUp size={15}/></button>
       <button className="icon" title="删除" onClick={() => update({apps:items.filter((_,j)=>i!==j)})}><Trash2 size={15}/></button>
     </div>)}
+    {macOS && <p>选择 .app 可匹配包内进程。进程名或路径末尾的 * 匹配同一目录下的名称前缀。</p>}
   </div>
 }
 
@@ -318,11 +320,12 @@ function Toggle({ label, enabled, change }: { label: string; enabled: boolean; c
 function Source({ found, request }: { found: boolean; request: (action: 'import' | 'choose') => void }) {
   return <div className="sb-source">
     <h3><Import size={16}/>{found ? '读取本机订阅与规则' : '选择本机配置来源'}</h3>
-    <p>从已有的 v2rayN 安装中读取订阅、节点、代理链和当前路由方案。保留原文件和正在运行的客户端。</p>
+    {macOS ? <p>选择包含 profile.json、plan.json 和 assets 的 NetDock 目录，或兼容的 v2rayN 数据目录。系统代理和 TUN 默认关闭。</p>
+      : <p>从已有的 v2rayN 安装中读取订阅、节点、代理链和当前路由方案。保留原文件和正在运行的客户端。</p>}
     <p className="sb-risk"><ShieldAlert size={15}/>导入后订阅链接和节点凭据将以明文保存在本机。请勿分享配置文件。</p>
     <div className="sb-row">
-      <button className="secondary" onClick={() => request('import')}>自动查找并导入</button>
-      <button className="link" onClick={() => request('choose')}><FolderOpen size={15}/>选择 v2rayN.exe</button>
+      {(!macOS || found) && <button className="secondary" onClick={() => request('import')}>{macOS ? '导入本机 v2rayN' : '自动查找并导入'}</button>}
+      <button className="link" onClick={() => request('choose')}><FolderOpen size={15}/>{macOS ? '选择配置目录' : '选择 v2rayN.exe'}</button>
     </div>
   </div>
 }
@@ -380,7 +383,7 @@ function ConfirmDialog({ action, view, draft, cancel, submit }: {
       </div>
       {view.running && action === 'start' && <p>{restartReason(view,draft)}，重启将中断此代理上的现有连接。</p>}
       {view.running && action !== 'start' && <p>无需重启代理，已建立的连接沿用原出口。</p>}
-      {!switching && (draft.systemProxy || draft.clearProxy) && <p>将修改当前用户的 Windows 代理设置。请先退出其他系统代理客户端。</p>}
+      {!switching && (draft.systemProxy || draft.clearProxy) && <p>{macOS ? '将修改当前 Wi-Fi 或以太网的代理设置。' : '将修改当前用户的 Windows 代理设置。'}请先退出其他系统代理客户端。</p>}
       {action === 'start' && draft.tun && <p className="sb-risk">TUN 需管理员权限，会改变系统路由，可能影响办公 VPN 和 DNS。请先关闭其他透明代理。</p>}
       {current.insecure && <label className="sb-agree">
         <input type="checkbox" checked={allow} onChange={e => setAllow(e.target.checked)}/>
@@ -626,7 +629,7 @@ export function SingBox({ record }: { record: (message: string) => void }) {
     {view?.readOnly && <p>开发模式仅显示状态。请在打包后的 NetDock 桌面应用中导入和启动。</p>}
     {view && draft && <fieldset disabled={disabled} aria-busy={!!busy}>
       {!catalog ? <Source found={view.sourceFound} request={action => request(action)}/> : <>
-        {view.sourceFound && (draft.systemProxy || draft.clearProxy) && <div className="sb-message" role="alert">v2rayN 仍在运行。启动前请先退出 v2rayN，并行测试请选「不改变系统代理」。</div>}
+        {!macOS && view.sourceFound && (draft.systemProxy || draft.clearProxy) && <div className="sb-message" role="alert">v2rayN 仍在运行。启动前请先退出 v2rayN，并行测试请选「不改变系统代理」。</div>}
         <div className="sb-tabs" role="group" aria-label="代理方案">
           {(Object.keys(panels) as Panel[]).map(id => <button key={id} aria-pressed={panel === id} onClick={() => setPanel(id)}>{panels[id]}</button>)}
         </div>
@@ -672,8 +675,8 @@ export function SingBox({ record }: { record: (message: string) => void }) {
               ? '连续 3 轮确认 IPv6 故障且 IPv4 可用时，公网双栈域名改用 IPv4。连续 2 轮恢复后自动切回。'
               : draft.ipv6Mode === 'native' ? '保留原有 DNS 结果，停止自动检测。' : '仅对 TUN 普通 DNS 生效。保留内网和纯 IPv6 域名。'}</small>
           </div>
-          <details className="sb-fold"><summary>Windows 系统代理</summary>
-            {draft.systemProxy && <p>系统入口　{draft.tun?'127.0.0.2':'127.0.0.1'}:{draft.port}</p>}
+          <details className="sb-fold"><summary>{macOS ? 'macOS' : 'Windows'} 系统代理</summary>
+            {draft.systemProxy && <p>系统入口　{!macOS && draft.tun?'127.0.0.2':'127.0.0.1'}:{draft.port}</p>}
             <SystemProxy draft={draft} update={update}/>
           </details>
           <details className="sb-fold" open={!!portsBusy || selection(catalog,draft).insecure}><summary>本地端口与证书</summary>

@@ -610,7 +610,8 @@ fn template(dir: &Path, core: &Value, landing: &Value) -> Result<Value> {
     }
     let mut dns = core["dns"].clone();
     for s in array(&dns["servers"])? {
-        if !matches!(s["type"].as_str(), Some("udp" | "https" | "hosts"))
+        if !(matches!(s["type"].as_str(), Some("udp" | "https" | "hosts"))
+            || (cfg!(target_os = "macos") && s["type"] == "local"))
             || (s["type"] == "hosts" && s.get("path").is_some())
             || s.get("tls").is_some()
             || s.get("headers").is_some()
@@ -640,9 +641,45 @@ fn action(target: &str) -> Result<Value> {
         _ => Err("请选择有效的分流出口".into()),
     }
 }
+#[cfg(windows)]
 pub(super) const BROWSERS: &str =
     r"(?i)(^|\\)(chrome|msedge|firefox|brave|vivaldi|opera|arc|zen|waterfox|chromium)\.exe$";
 
+#[cfg(target_os = "macos")]
+pub(super) const BROWSERS: &str = r"(?i)(^|/)(Google Chrome|Microsoft Edge|Firefox|Brave Browser|Vivaldi|Opera|Arc|Zen|Waterfox|Chromium|Safari)\.app/Contents/|(^|/)com\.apple\.WebKit\.Networking$";
+
+#[cfg(target_os = "macos")]
+pub(super) fn pattern(path: &str) -> Result<String> {
+    let raw = path.trim().trim_end_matches('/');
+    if raw.is_empty()
+        || raw.len() > 2048
+        || raw.chars().any(char::is_control)
+        || raw.contains('\\')
+        || raw.ends_with(".exe")
+        || raw.split('/').any(|s| matches!(s, "." | ".."))
+        || (raw.contains('/') && !raw.starts_with('/'))
+    {
+        return Err("请填写 macOS 进程名、.app 或完整绝对路径".into());
+    }
+    let prefix = if raw.starts_with('/') { "^" } else { "(^|/)" };
+    if let Some(stem) = raw.strip_suffix('*') {
+        if stem.is_empty() || stem.contains('*') || stem == "/" {
+            return Err("请填写具体的进程名或路径前缀".into());
+        }
+        return Ok(format!("(?i){prefix}{}[^/]*$", regex::escape(stem)));
+    }
+    if raw.contains('*') {
+        return Err("通配符只支持放在进程名或路径末尾".into());
+    }
+    let suffix = if raw.ends_with(".app") {
+        "/Contents/.*$"
+    } else {
+        "$"
+    };
+    Ok(format!("(?i){prefix}{}{suffix}", regex::escape(raw)))
+}
+
+#[cfg(windows)]
 pub(super) fn pattern(path: &str) -> Result<String> {
     let raw = path.trim().replace('/', "\\");
     let invalid = || "应用规则需要 exe 文件名或完整 Windows 路径".to_owned();
@@ -691,7 +728,7 @@ pub(super) fn suffix(value: &str) -> Result<String> {
     Ok(domain)
 }
 
-fn ip_range(raw: &str) -> Result<String> {
+pub(super) fn ip_range(raw: &str) -> Result<String> {
     use std::net::IpAddr;
     const BAD: &str = "请填写 IPv4、IPv6 地址或有效的 CIDR 网段";
     let (addr, bits) = match raw.split_once('/') {
@@ -802,7 +839,14 @@ fn normal_rules(
                     _ => return Err("不支持的匹配方式".into()),
                 };
                 let mut route = action(&domain.target)?;
-                route["inbound"] = json!(["normal"]);
+                // Keep office exceptions ahead of application rules when the
+                // same app reaches the VPN through an explicit proxy or TUN.
+                let inlets = if cfg!(target_os = "macos") && plan.tun && domain.target == "direct" {
+                    json!(["normal", "app-tun"])
+                } else {
+                    json!(["normal"])
+                };
+                route["inbound"] = inlets.clone();
                 route[field] = json!([domain.suffix]);
                 if plan.tun {
                     let mut browser = route.clone();
@@ -821,7 +865,7 @@ fn normal_rules(
                     "direct" => json!({"server":direct_dns}),
                     _ => json!({"server":remote_dns}),
                 };
-                resolver["inbound"] = json!(["normal"]);
+                resolver["inbound"] = inlets;
                 resolver[field] = json!([domain.suffix]);
                 dns.push(resolver);
             }
@@ -883,6 +927,17 @@ fn outbounds(snapshot: &Snapshot, plan: &Plan) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+pub(super) fn direct_resolver(config: &Value) -> Option<&Value> {
+    config["dns"]["servers"].as_array()?.iter().find(|s| {
+        s.get("detour").is_none()
+            && s["tag"].is_string()
+            && (s["type"] == "https"
+                || (cfg!(target_os = "macos")
+                    && s["type"] == "local"
+                    && s["tag"] == config["route"]["default_domain_resolver"]["server"]))
+    })
+}
+
 pub fn compile(snapshot: &Snapshot, plan: &Plan) -> Result<Value> {
     compile_with(snapshot, plan, None)
 }
@@ -928,12 +983,7 @@ pub(super) fn compile_with(
         }
         rules.push(direct);
     }
-    let direct_dns = array(&config["dns"]["servers"])?
-        .iter()
-        .find(|s| s["type"] == "https" && s.get("detour").is_none())
-        .and_then(|s| s.get("tag"))
-        .ok_or(LAYOUT)?
-        .clone();
+    let direct_dns = direct_resolver(&config).ok_or(LAYOUT)?["tag"].clone();
     let (mut custom, dns_custom) = match live.as_deref_mut() {
         Some(sets) => sets.priority(plan, &direct_dns, &config["dns"]["final"])?,
         _ => normal_rules(plan, &direct_dns, &config["dns"]["final"])?,
@@ -1289,7 +1339,7 @@ pub(super) mod tests {
             domain("ip", "192.0.2.1/32", "direct"),
         ];
         plan.apps.push(
-            serde_json::from_value(json!({"path":"legacy-app.exe","target":"normal"})).unwrap(),
+            serde_json::from_value(json!({"path":if cfg!(windows) { "legacy-app.exe" } else { "legacy-app.app" },"target":"normal"})).unwrap(),
         );
         assert!(plan.apps[0].enabled);
         let render = |plan: &Plan| {
@@ -1451,7 +1501,12 @@ pub(super) mod tests {
             tun: true,
             apps: vec![AppRule {
                 enabled: true,
-                path: "Example.exe".into(),
+                path: if cfg!(windows) {
+                    "Example.exe"
+                } else {
+                    "Example.app"
+                }
+                .into(),
                 target: "normal".into(),
             }],
             domains: vec![DomainRule {
@@ -1479,8 +1534,13 @@ pub(super) mod tests {
         assert_eq!(r[10]["outbound"], "isp");
         assert!(!r.to_string().contains("test.exe"));
         let matcher = Regex::new(r[8]["process_path_regex"][0].as_str().unwrap()).unwrap();
-        assert!(matcher.is_match(r"C:\Example\EXAMPLE.EXE"));
-        assert!(!matcher.is_match(r"C:\Example\notexample.exe"));
+        if cfg!(windows) {
+            assert!(matcher.is_match(r"C:\Example\EXAMPLE.EXE"));
+            assert!(!matcher.is_match(r"C:\Example\notexample.exe"));
+        } else {
+            assert!(matcher.is_match("/Applications/Example.app/Contents/MacOS/Example"));
+            assert!(!matcher.is_match("/Applications/NotExample.app/Contents/MacOS/Example"));
+        }
         assert_eq!(cfg["dns"]["rules"][1]["action"], "reject");
         assert!(pattern(r"C:\..\App.exe").is_err());
         assert!(suffix("https://example.invalid").is_err());
@@ -1543,7 +1603,12 @@ pub(super) mod tests {
             tun: true,
             apps: vec![AppRule {
                 enabled: true,
-                path: "Editor.exe".into(),
+                path: if cfg!(windows) {
+                    "Editor.exe"
+                } else {
+                    "Editor.app"
+                }
+                .into(),
                 target: "isp".into(),
             }],
             domains: vec![domain("suffix", "blocked.invalid", "block")],

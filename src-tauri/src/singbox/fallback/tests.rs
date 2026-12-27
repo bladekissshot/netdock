@@ -1,7 +1,10 @@
 use super::*;
+#[cfg(windows)]
 use crate::singbox::{manage, storage};
 use simple_dns::{Name, Packet, PacketFlag, Question, CLASS, RCODE, TYPE};
-use std::{path::PathBuf, time::Duration};
+#[cfg(windows)]
+use std::path::PathBuf;
+use std::time::Duration;
 
 #[test]
 fn migration_and_tun_filter_availability() {
@@ -90,6 +93,7 @@ fn query_raw(port: u16, host: &str, kind: TYPE) -> Vec<u8> {
 }
 
 #[test]
+#[cfg(windows)]
 #[ignore = "real DNS through isolated loopback listeners with the installed core; no TUN or proxy changes"]
 fn local_auto_fallback() -> Result<(), String> {
     let dir = PathBuf::from(std::env::var_os("NETDOCK_CHECK_DIR").ok_or("missing data root")?);

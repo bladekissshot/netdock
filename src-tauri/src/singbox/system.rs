@@ -4,10 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     fs, io,
-    net::{Ipv4Addr, Ipv6Addr, TcpListener},
-    os::windows::{ffi::OsStringExt, process::CommandExt},
+    net::{Ipv4Addr, Ipv6Addr},
+    os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
-    process::Command,
     ptr::{self, null},
 };
 use windows_sys::Win32::{
@@ -29,19 +28,9 @@ use winreg::{
 // listener (including command-line tools launched by the Codex API profile).
 pub const MANAGED_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 
-pub fn busy(plan: &Plan, own: Option<&Plan>) -> bool {
-    if plan.tun
-        && plan.system_proxy
-        && !own.is_some_and(|a| a.tun && a.system_proxy && a.port == plan.port)
-        && TcpListener::bind((MANAGED_IP, plan.port)).is_err()
-    {
-        return true;
-    }
-    [plan.port, plan.isp_port].into_iter().any(|p| {
-        !own.is_some_and(|a| p == a.port || p == a.isp_port)
-            && TcpListener::bind((Ipv4Addr::LOCALHOST, p)).is_err()
-    })
-}
+#[path = "networking.rs"]
+mod networking;
+pub use networking::*;
 
 // Look only for the migration source, never inspect linked apps or their arguments.
 pub fn source() -> Option<PathBuf> {
@@ -178,46 +167,6 @@ pub fn default_bypass() -> String {
         items.push(format!("172.{n}.*"));
     }
     normalize_bypass(&items.join(";")).unwrap_or_else(|_| "localhost;127.*;[::1];<local>".into())
-}
-
-fn normalize_bypass(text: &str) -> Result<String, String> {
-    let mut entries = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for raw in text
-        .split([';', ',', '\n', '\r', '，', '；'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if raw.len() > 512
-            || raw
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || "/\\?#@\"".contains(c))
-            || (raw.contains(['<', '>']) && !raw.eq_ignore_ascii_case("<local>"))
-        {
-            return Err(
-                "系统代理例外请填主机名、IP、通配符或 <local>，多项用分号或换行分隔。".into(),
-            );
-        }
-        if seen.insert(raw.to_lowercase()) {
-            entries.push(raw)
-        }
-    }
-    let normalized = entries.join(";");
-    if normalized.encode_utf16().count() > 16000 {
-        return Err("系统代理例外列表过长".into());
-    }
-    Ok(normalized)
-}
-
-pub fn normalize(plan: &mut Plan) -> Result<(), String> {
-    if plan.clear_proxy && plan.system_proxy {
-        return Err("不能同时设置和清除系统代理".into());
-    }
-    plan.bypass = Some(match &plan.bypass {
-        Some(text) => normalize_bypass(text)?,
-        None => default_bypass(),
-    });
-    super::import::normalize_domains(plan)
 }
 
 fn proxy_values(old: &Proxy, plan: &Plan) -> Result<Proxy, String> {
@@ -482,77 +431,6 @@ pub(super) fn vpn_routes(tun: bool) -> Result<VpnRoutes, String> {
         office,
         split_ready,
     })
-}
-
-pub fn probe(port: u16) -> String {
-    let Ok(dir) = std::env::var("SystemRoot") else {
-        return "测试工具不可用".into();
-    };
-    let output = Command::new(Path::new(&dir).join("System32/curl.exe"))
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "-q",
-            "--silent",
-            "--output",
-            "NUL",
-            "--write-out",
-            "%{response_code}",
-            "--max-time",
-            "12",
-            "--connect-timeout",
-            "8",
-            "--proxy",
-            &format!("http://127.0.0.1:{port}"),
-            "--noproxy",
-            "",
-            "https://www.gstatic.com/generate_204",
-        ])
-        .output();
-    match output {
-        Ok(out) if out.status.success() && out.stdout == b"204" => "HTTPS 可达".into(),
-        Ok(_) => "未收到 HTTPS 204".into(),
-        Err(_) => "无法调用系统 curl".into(),
-    }
-}
-
-// Do not return public IP addresses to the WebView or retain the trace response.
-pub fn egress(port: u16) -> Option<std::net::IpAddr> {
-    trace(port).map(|v| v.0)
-}
-
-pub fn trace(port: u16) -> Option<(std::net::IpAddr, bool)> {
-    let output =
-        Command::new(PathBuf::from(std::env::var_os("SystemRoot")?).join("System32/curl.exe"))
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-q",
-                "--silent",
-                "--fail",
-                "--max-time",
-                "8",
-                "--max-filesize",
-                "8192",
-                "--proxy",
-                &format!("http://127.0.0.1:{port}"),
-                "--noproxy",
-                "",
-                "https://www.cloudflare.com/cdn-cgi/trace",
-            ])
-            .output()
-            .ok()?;
-    if !output.status.success() {
-        #[cfg(test)]
-        eprintln!(
-            "Cloudflare Trace on port {port}, curl status {}",
-            output.status
-        );
-        return None;
-    }
-    let body = std::str::from_utf8(&output.stdout).ok()?;
-    let ip = body
-        .lines()
-        .find_map(|line| line.strip_prefix("ip=")?.trim().parse().ok())?;
-    Some((ip, body.lines().any(|line| line.trim() == "loc=JP")))
 }
 
 #[cfg(test)]

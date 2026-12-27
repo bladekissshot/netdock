@@ -1,3 +1,4 @@
+import { macOS, credentialStore, tray } from './platform'
 import { useEffect, useRef, useState } from 'react'
 import { Activity, Boxes, Check, ChevronRight, History, LayoutGrid, LockKeyhole, Monitor, Settings2, Wifi } from 'lucide-react'
 import { clock } from './model'
@@ -53,7 +54,7 @@ function ProxyStatus({ open }: { open: () => void }) {
 export default function App() {
   if (!desktop) return <main className="browser-notice"><section className="panel">
     <Brand/><h1>请打开桌面应用</h1>
-    <p>网络监控和 OpenConnect 需要本机系统服务。请双击项目根目录的 netdock.exe。</p>
+    <p>网络监控和 OpenConnect 需要本机系统服务。请打开 {macOS ? 'NetDock.app' : 'netdock.exe'}。</p>
   </section></main>
   return <Dashboard/>
 }
@@ -115,7 +116,7 @@ function Dashboard() {
         </div>
       </header>
       {phase === 'stopping' && <div className="oc-setup" role="status">正在停止受管连接，等待客户端清理。请取消尚未处理的认证弹窗。</div>}
-      {phase === 'stopFailed' && <div className="oc-setup" role="alert">清理尚未完成，NetDock 已保留在托盘。请取消验证弹窗、查看诊断日志，再重试断开或退出。</div>}
+      {phase === 'stopFailed' && <div className="oc-setup" role="alert">清理尚未完成，NetDock 已保留在{tray}。请取消验证弹窗、查看诊断日志，再重试断开或退出。</div>}
       {page === 'overview' && <>
         <div className="first-row live">{traffic}{adapters}</div>
         {timeline}
@@ -124,14 +125,14 @@ function Dashboard() {
       {page === 'apps' && <ApplicationCenter openSingBox={openSingBox} record={record} phase={phase} reachability={reachability} session={session} logs={() => go('events')}/>}
       {page === 'events' && <LogCenter {...diagnostics}/>}
       {page === 'settings' && <section className="panel"><div className="panel-head"><h2>运行与隐私</h2></div>
-        <div className="row">关闭窗口<b>隐藏到托盘，继续管理连接</b></div>
-        <div className="row">从托盘退出<b>先停止托管代理和 VPN，不影响外部实例</b></div>
+        <div className="row">关闭窗口<b>隐藏到{tray}，继续管理连接</b></div>
+        <div className="row">从{tray}退出<b>先停止托管代理和 VPN，不影响外部实例</b></div>
         <div className="row">OpenConnect 运行策略<b>{policies[policy]} · {phases[phase]}</b></div>
         <div className="row">数据来源<b>本机接口与托管服务</b></div>
         <div className="row">采样周期<b>2 秒</b></div>
         <div className="row">诊断日志<b>CLI 512 行 · 应用 200 条 · 后台 128 条</b></div>
         <button className="row" onClick={() => go('apps')}>OpenConnect 连接方案与凭据<ChevronRight size={16}/></button>
-        <p className="note">日志仅保留在内存中，可手动清空。关闭窗口不会停止托管。彻底退出时会先断开托管连接；若未确认清理完成，程序继续驻留。连接方案和授权的凭据保存在 Windows 凭据管理器，可在应用中心删除。</p>
+        <p className="note">日志仅保留在内存中，可手动清空。关闭窗口不会停止托管。彻底退出时会先断开托管连接；若未确认清理完成，程序继续驻留。连接方案和授权的凭据保存在{credentialStore}，可在应用中心删除。</p>
       </section>}
     </main>
   </div>

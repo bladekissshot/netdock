@@ -131,7 +131,12 @@ impl Sets {
                 browser["process_path_regex"] = json!([BROWSERS]);
                 routes.push(browser);
             }
-            rule["inbound"] = json!(["normal"]);
+            rule["inbound"] =
+                if cfg!(target_os = "macos") && plan.tun && rule["outbound"] == "direct" {
+                    json!(["normal", "app-tun"])
+                } else {
+                    json!(["normal"])
+                };
             routes.push(rule);
         }
         let mut dns = self.ordered("dns", domains)?;

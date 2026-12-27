@@ -61,8 +61,8 @@ impl Event {
         let (level, message) = match self {
             Starting => ("info", "正在启动无窗口的 OpenConnect"),
             Started => ("info", "CLI 已在后台启动，等待网关响应"),
-            Password => ("info", "等待 Windows 安全窗口确认本次登录"),
-            Challenge => ("info", "网关要求动态码，请查看 Windows 安全窗口"),
+            Password => ("info", "等待系统安全窗口确认本次登录"),
+            Challenge => ("info", "网关要求动态码，请查看系统安全窗口"),
             Tls => ("info", "与网关的 TLS 连接已建立"),
             Tunnel => ("info", "CLI 已配置隧道参数"),
             Dtls => ("info", "DTLS 通道已建立"),
@@ -89,7 +89,7 @@ impl Event {
                 "未观察到认证完成，已结束本次输入等待，请核对隧道状态",
             ),
             Skipped => ("info", "已有外部实例，仅观察，不接管或重复启动"),
-            StartFailed => ("error", "自动连接未启动，请检查安装、凭据与 Windows 授权"),
+            StartFailed => ("error", "自动连接未启动，请检查安装、凭据与系统授权"),
             Preflight => ("info", "启动预检：检查上次退出、运行策略和已有实例"),
             Recovery => ("warn", "上次未正常退出，正在复核旧会话与运行标记"),
             Cleaned => ("info", "上次运行记录已核对，未改动外部连接"),
@@ -175,7 +175,7 @@ pub struct Report {
     pub session: Option<String>,
     pub phase: super::Phase,
     pub policy: super::Policy,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub reachability: super::reachability::Status,
 }
 

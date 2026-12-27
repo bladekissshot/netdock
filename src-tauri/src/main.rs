@@ -2,6 +2,8 @@
 
 mod bindings;
 mod codex;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(any(windows, target_os = "macos"))]
 mod migration;
 mod network;
@@ -76,12 +78,12 @@ async fn singbox_app_file(app: AppHandle) -> Result<Option<String>, String> {
 
 #[tauri::command]
 async fn openconnect_file(app: AppHandle, kind: String) -> oc::Result<Option<String>> {
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (app, kind);
-        Err("仅 Windows 支持证书选择")
+        Err("此平台不支持证书选择")
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     tauri::async_runtime::spawn_blocking(move || {
         if tauri::is_dev() {
             return Err("请使用打包版管理证书");
@@ -109,11 +111,11 @@ async fn openconnect_file(app: AppHandle, kind: String) -> oc::Result<Option<Str
 
 #[tauri::command]
 fn openconnect_output(clear: bool) -> oc::Result<serde_json::Value> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         serde_json::to_value(oc::output(clear)?).map_err(|_| "无法读取 CLI 输出")
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = clear;
         Ok(serde_json::json!([]))
@@ -185,6 +187,8 @@ fn request_exit(app: &AppHandle) {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    macos::worker();
     #[cfg(windows)]
     oc::worker();
     #[cfg(windows)]
@@ -217,7 +221,7 @@ fn main() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 let handle = app.handle().clone();
                 std::thread::Builder::new()
@@ -248,6 +252,10 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("NetDock 启动失败")
         .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if matches!(event, tauri::RunEvent::Reopen { .. }) {
+                show_main_window(app);
+            }
             if let tauri::RunEvent::ExitRequested { api, .. } = event {
                 if !app.state::<oc::Controller>().finished.load(SeqCst) {
                     api.prevent_exit();

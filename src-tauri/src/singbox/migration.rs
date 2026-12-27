@@ -2,18 +2,22 @@ use super::{
     import::{self, Snapshot},
     Plan,
 };
+#[cfg(windows)]
+use crate::migration::archive::{LARGE, LIMIT};
 use crate::migration::{
-    archive::{Entries, INVALID, LARGE, LIMIT},
+    archive::{Entries, INVALID},
     files::Changes,
     Result,
 };
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::Path};
+#[cfg(windows)]
 use zeroize::Zeroizing;
 
 const PROFILE: &str = "profile.json";
 const PLAN: &str = "plan.json";
 const ASSET: &str = "迁移包的 SRS 规则库缺失或校验失败";
+#[cfg(windows)]
 const CORE: &str = "未找到匹配的 Windows 内核，请导出包含内核的完整迁移包";
 fn hash(bytes: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA256, bytes)
@@ -158,6 +162,7 @@ pub fn prepare(
     plan.codex_isp = false;
     plan.codex_api = false;
     let mut note = summary(&source, &plan);
+    changes.json(dir.join("startup.json"), &json!({"autoConnect":false}))?;
     if mac {
         entries.remove("sing-box.exe");
         entries.remove("libcronet.dll");
@@ -173,7 +178,9 @@ pub fn prepare(
             .ok_or(INVALID)?
             .splice(0..0, priority);
         changes.json(dir.join("config.json"), &cfg)?;
-        note.push_str("\n生成 macOS 本地双入口配置，跳过 Windows 进程规则、系统代理和 TUN。");
+        note.push_str(
+            "\n生成 macOS 双入口配置，跳过 Windows 进程规则，关闭自动连接、系统代理和 TUN。",
+        );
     } else {
         #[cfg(windows)]
         {
@@ -196,7 +203,6 @@ pub fn prepare(
             }
             super::system::normalize(&mut plan)?;
             import::compile(&source, &plan)?;
-            changes.json(dir.join("startup.json"), &json!({"autoConnect":false}))?;
             note.push_str("\n自动连接已关闭，请核对应用路径、系统代理和 TUN 后手动启动。");
         }
         #[cfg(not(windows))]
@@ -207,30 +213,35 @@ pub fn prepare(
     Ok(note)
 }
 
-#[cfg(windows)]
 pub fn verify(dir: &Path) -> Result<()> {
     let (source, plan) = super::storage::load(dir)?;
-    super::runtime::verify(&super::storage::exe(dir))?;
-    import::compile(&source, &plan)?;
+    let exe = super::storage::exe(dir);
+    #[cfg(windows)]
+    {
+        super::runtime::verify(&exe)?;
+        import::compile(&source, &plan)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let cfg = super::manage::compile(&source, &plan)?;
+        super::runtime::check(&exe, &cfg)?;
+    }
     Ok(())
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn portable_profile_rebases_paths_and_skips_windows_features() {
-        let d = tempfile::tempdir().unwrap();
-        let from = d.path().join("from");
+        let d = crate::migration::files::test_dir();
         let to = d.path().join("to");
-        std::fs::create_dir_all(from.join("assets")).unwrap();
         let mut source = import::tests::profile();
         let bytes = b"test-only";
         let name = format!("{}.srs", hash(bytes));
-        let path = from.join("assets").join(&name);
-        std::fs::write(&path, bytes).unwrap();
+
         source.template["route"]["rule_set"] =
-            json!([{"tag":"test","type":"local","format":"binary","path":path}]);
+            json!([{"tag":"test","type":"local","format":"binary","path":name}]);
         let plan = Plan {
             tun: true,
             system_proxy: true,
@@ -238,9 +249,27 @@ mod tests {
             accept_insecure: true,
             ..Default::default()
         };
-        super::super::storage::commit(&from, &source, &plan).unwrap();
         let mut e = Entries::new();
-        export(&from, &mut e, false).unwrap().unwrap();
+        #[cfg(windows)]
+        {
+            let from = d.path().join("from");
+            let path = from.join("assets").join(&name);
+            std::fs::create_dir_all(from.join("assets")).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            source.template["route"]["rule_set"][0]["path"] = json!(path);
+            super::super::storage::commit(&from, &source, &plan).unwrap();
+            export(&from, &mut e, false).unwrap().unwrap();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            e.insert(name.clone(), bytes.to_vec().into());
+            e.insert(PROFILE.into(), serde_json::to_vec(&source).unwrap().into());
+            e.insert(PLAN.into(), serde_json::to_vec(&plan).unwrap().into());
+            e.insert("sing-box.exe".into(), Default::default());
+            e.insert("libcronet.dll".into(), Default::default());
+        }
+        super::super::storage::save(&to.join("startup.json"), &json!({"autoConnect":true}))
+            .unwrap();
         let mut changes = Changes::default();
         assert!(prepare(&to, &mut e.clone(), &mut changes, false).is_err());
         let mut broken = e.clone();
@@ -259,5 +288,10 @@ mod tests {
         let cfg: Value = super::super::storage::read(&to.join("config.json")).unwrap();
         assert_eq!(cfg["inbounds"].as_array().unwrap().len(), 2);
         assert!(!to.join("core").exists());
+        assert!(
+            !super::super::startup::Preference::load(&to)
+                .unwrap()
+                .auto_connect
+        );
     }
 }

@@ -2,15 +2,16 @@
 //! Endpoints are private machine settings, never bundled into the app or returned via IPC.
 use super::{channel::Channel, diagnostics::Event};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use std::{ffi::OsString, os::windows::ffi::OsStringExt};
 use std::{
-    ffi::OsString,
-    os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{net::TcpStream, process::Command, task::JoinSet, time::timeout};
+#[cfg(windows)]
 use windows_sys::Win32::System::{
     SystemInformation::GetSystemDirectoryW, Threading::CREATE_NO_WINDOW,
 };
@@ -49,6 +50,18 @@ fn valid_host(host: &str) -> bool {
         })
 }
 
+#[cfg(target_os = "macos")]
+async fn ping(host: String) -> bool {
+    Command::new("/sbin/ping")
+        .args(["-n", "-c", "1", "-W", "60000", &host])
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .is_ok_and(|r| r.status.success())
+}
+
+#[cfg(windows)]
 async fn ping(host: String) -> bool {
     let mut system = [0u16; 260];
     // SAFETY: the buffer length is provided in UTF-16 code units.

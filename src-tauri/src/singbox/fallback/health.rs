@@ -1,10 +1,14 @@
 use super::{dns, Arc, IpNet, Mutex};
+#[cfg(windows)]
 use crate::singbox::{ipv6, system::Routes};
+#[cfg(target_os = "macos")]
+use libc::{AF_INET, AF_INET6};
 use serde::Serialize;
 use simple_dns::{Name, Packet, Question, CLASS, TYPE};
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
 use std::{
     net::{IpAddr, SocketAddr},
-    os::windows::io::AsRawSocket,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -12,6 +16,7 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
+#[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::*;
 
 const SITES: [&str; 3] = ["www.qq.com", "www.baidu.com", "www.163.com"];
@@ -105,6 +110,7 @@ impl Health {
 // connection even starts. Pin both families explicitly (Windows uses
 // network byte order for IP_UNICAST_IF and host order for IPV6_UNICAST_IF).
 async fn connect(ip: IpAddr, index: u32) -> Option<bool> {
+    #[cfg(windows)]
     let (socket, level, opt, value) = if ip.is_ipv6() {
         (
             TcpSocket::new_v6().ok()?,
@@ -120,6 +126,7 @@ async fn connect(ip: IpAddr, index: u32) -> Option<bool> {
             index.to_be(),
         )
     };
+    #[cfg(windows)]
     if unsafe {
         setsockopt(
             socket.as_raw_socket() as usize,
@@ -132,6 +139,37 @@ async fn connect(ip: IpAddr, index: u32) -> Option<bool> {
     {
         return None;
     }
+    #[cfg(target_os = "macos")]
+    let socket = {
+        use std::os::fd::AsRawFd;
+        let (socket, level, option) = if ip.is_ipv6() {
+            (
+                TcpSocket::new_v6().ok()?,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_BOUND_IF,
+            )
+        } else {
+            (
+                TcpSocket::new_v4().ok()?,
+                libc::IPPROTO_IP,
+                libc::IP_BOUND_IF,
+            )
+        };
+        // Darwin takes the interface index in host byte order for both families.
+        if unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                option,
+                (&raw const index).cast(),
+                size_of_val(&index) as libc::socklen_t,
+            )
+        } != 0
+        {
+            return None;
+        }
+        socket
+    };
     let result = timeout(
         Duration::from_secs(3),
         socket.connect(SocketAddr::new(ip, 443)),
@@ -145,7 +183,11 @@ async fn round(upstream: u16, excluded: Arc<Vec<IpNet>>) -> Sample {
     let mut tasks = JoinSet::new();
     for family in [AF_INET6, AF_INET] {
         let six = family == AF_INET6;
-        let Ok(index) = ipv6::physical_index(family) else {
+        #[cfg(windows)]
+        let index = ipv6::physical_index(family);
+        #[cfg(target_os = "macos")]
+        let index = physical_default(family).map(|route| route.map(|(index, _)| index));
+        let Ok(index) = index else {
             continue;
         };
         let kind = if six { TYPE::AAAA } else { TYPE::A };
@@ -180,6 +222,7 @@ async fn round(upstream: u16, excluded: Arc<Vec<IpNet>>) -> Sample {
 
 // Compare only physical defaults and their on-link prefixes. A VPN adding
 // routes or the lifetime of an RA counting down must not trigger new probes.
+#[cfg(windows)]
 fn network() -> Option<Vec<(u32, u8, [u8; 16])>> {
     let table = Routes::read(AF_UNSPEC)?;
     let mut key = vec![];
@@ -213,6 +256,46 @@ fn network() -> Option<Vec<(u32, u8, [u8; 16])>> {
     }
     key.sort_unstable();
     Some(key)
+}
+
+// A scoped utun default may precede the physical route. Only consider
+// Ethernet/Wi-Fi devices, and skip a probe when the route table is unavailable.
+#[cfg(target_os = "macos")]
+fn physical_default(family: i32) -> Result<Option<(u32, String)>, ()> {
+    let family = if family == AF_INET { "inet" } else { "inet6" };
+    let routes = super::super::system::route_table(family).map_err(|_| ())?;
+    for line in routes.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("default") {
+            continue;
+        }
+        let gateway = fields.next().ok_or(())?;
+        let flags = fields.next().ok_or(())?;
+        let name = fields.next().ok_or(())?;
+        if !flags.contains('U') || !name.starts_with("en") {
+            continue;
+        }
+        let device = std::ffi::CString::new(name).map_err(|_| ())?;
+        let index = unsafe { libc::if_nametoindex(device.as_ptr()) };
+        if index == 0 {
+            return Err(());
+        }
+        return Ok(Some((index, gateway.to_owned())));
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+fn network() -> Option<Vec<(u32, String)>> {
+    Some(
+        [
+            physical_default(AF_INET).ok()?,
+            physical_default(AF_INET6).ok()?,
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+    )
 }
 
 pub(super) async fn monitor(state: Arc<Mutex<Health>>, port: u16, excluded: Arc<Vec<IpNet>>) {

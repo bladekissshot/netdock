@@ -1,21 +1,24 @@
-//! Session-local, pagefile-backed ring shared by the desktop and its elevated helper.
+//! Session-local rings. Windows maps them into its helper, macOS owns them in the desktop.
 //! The CLI transcript has its own ring, independent of event and control slots.
 use super::diagnostics::{Event, Report};
 use super::Result;
+#[cfg(windows)]
+use std::ptr::null;
 use std::{
-    ptr::null,
     sync::{
         atomic::{AtomicU64, Ordering::SeqCst},
         OnceLock,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
     System::Memory::*,
 };
 
 const CAP: u64 = 128;
+#[cfg(windows)]
 const ERROR: &str = "无法打开本机会话诊断通道";
 #[repr(C)]
 struct Slot {
@@ -35,6 +38,14 @@ pub struct Channel {
     pub output: super::console::Transcript,
 }
 
+#[cfg(target_os = "macos")]
+pub fn open() -> Result<&'static Channel> {
+    static CHANNEL: OnceLock<Box<Channel>> = OnceLock::new();
+    // Only atomic integers and fixed arrays. Allocate the 2 MiB ring directly on the heap.
+    Ok(CHANNEL.get_or_init(|| unsafe { Box::<Channel>::new_zeroed().assume_init() }))
+}
+
+#[cfg(windows)]
 // Each process keeps one mapped view until exit. Windows releases the section when
 // the last process exits. No file is opened in a user-controlled directory by the helper.
 pub fn open() -> Result<&'static Channel> {
@@ -202,7 +213,7 @@ impl Drop for Session<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     #[test]

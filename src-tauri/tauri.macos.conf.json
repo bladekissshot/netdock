@@ -1,0 +1,13 @@
+{
+  "build": {
+    "beforeBuildCommand": "node scripts/prepare-mac.mjs && npm run build"
+  },
+  "bundle": {
+    "targets": ["app"],
+    "resources": {
+      "gen/sing-box-1.13.14-darwin-arm64/sing-box": "core/sing-box",
+      "gen/sing-box-1.13.14-darwin-arm64/LICENSE": "core/LICENSE"
+    },
+    "macOS": { "minimumSystemVersion": "12.0" }
+  }
+}

@@ -1,11 +1,10 @@
 import { useState, type FormEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { Download, FileLock2, FolderOpen, ShieldCheck } from 'lucide-react'
-
-const mac = /Mac/i.test(navigator.platform)
+import { macOS } from './platform'
 
 export function MigrationPanel() {
-  const [saving, setSaving] = useState(!mac)
+  const [saving, setSaving] = useState(!macOS)
   const [proxy, setProxy] = useState(true)
   const [codex, setCodex] = useState(true)
   const [macOnly, setMacOnly] = useState(false)
@@ -41,7 +40,7 @@ export function MigrationPanel() {
   return <div className="transfer">
     <div className="panel-head">
       <span className="mark proxy"><FileLock2 size={19}/></span><h2 className="grow">配置迁移</h2>
-      {!mac && <div className="transfer-mode">{[true, false].map(mode =>
+      {!macOS && <div className="transfer-mode">{[true, false].map(mode =>
         <button key={String(mode)} type="button" disabled={busy} aria-pressed={mode === saving}
           onClick={() => { clear(); setSaving(mode) }}>{mode ? '导出' : '导入'}</button>)}</div>}
     </div>
@@ -59,7 +58,7 @@ export function MigrationPanel() {
           仅用于 Mac，省略 Windows 内核（约 52 MiB）</label>}
         <label className="transfer-item">
           <input type="checkbox" checked={codex} onChange={event => setCodex(event.target.checked)}/>
-          <span><b>Codex 公司 API</b><small>{mac ? '将公司服务商、密钥与模型设置合并到本机 config.toml，保留项目和插件。' :
+          <span><b>Codex 公司 API</b><small>{macOS ? '将公司服务商、密钥与模型设置合并到本机 config.toml，保留项目和插件。' :
             saving ? '包括公司服务商、API 密钥和模型清单。请确认允许在目标设备使用。' :
             '写入 netdock/api.toml。导入后从 Codex 面板切换到公司 API。'}</small></span>
         </label>
@@ -70,7 +69,7 @@ export function MigrationPanel() {
           {saving && <label>确认密码<input type="password" name="repeat" autoComplete="new-password" required maxLength={128} placeholder="再次输入迁移密码"/></label>}
         </div>
         <small>{saving ? '忘记密码无法恢复。请将密码和文件分开保管，只在可信设备上传输。' :
-          mac ? 'Mac 生成双入口 config.json，需自备 sing-box 1.13.14。不会接管系统代理或启动 TUN。' :
+          macOS ? '导入代理前请停止托管代理。导入后可在 sing-box 面板手动启动，默认关闭系统代理和 TUN。' :
           '导入代理前请停止目标机的托管代理。原文件会保留为 .bak，导入后需手动启动。'}</small>
         <div className="app-buttons">
           <button className="primary" disabled={busy || (!proxy && !codex)}>

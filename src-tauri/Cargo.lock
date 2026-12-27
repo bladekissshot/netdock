@@ -1989,14 +1989,17 @@ name = "netdock"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "cc",
  "flate2",
  "ipnet",
+ "libc",
  "native-tls",
  "percent-encoding",
  "regex",
  "rfd",
  "ring",
  "rusqlite",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2",

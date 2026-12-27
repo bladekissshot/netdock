@@ -1,12 +1,11 @@
 mod model;
 pub use model::*;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use {serde_json::Value, tauri::AppHandle};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod fallback;
 #[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 mod import;
 #[cfg(windows)]
 mod ipv6;
@@ -16,23 +15,29 @@ pub(crate) mod migration;
 mod web;
 #[cfg(windows)]
 pub(crate) use ipv6::worker as ipv6_worker;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod manage;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod office;
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+#[path = "singbox/mac_runtime.rs"]
 pub(crate) mod runtime;
 #[cfg(windows)]
+pub(crate) mod runtime;
+#[cfg(any(windows, target_os = "macos"))]
 mod startup;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod steam;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod storage;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod subscriptions;
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+#[path = "singbox/mac_system.rs"]
 mod system;
 #[cfg(windows)]
+mod system;
+#[cfg(any(windows, target_os = "macos"))]
 pub use manage::{choose_app, handle, monitor, shutdown, Controller};
 #[cfg(windows)]
 pub(crate) use manage::{codex_route, with_codex_route, CodexRoute};
@@ -44,20 +49,20 @@ fn valid_tun(inlet: &serde_json::Value) -> bool {
     inlet["auto_route"] == true && inlet["strict_route"] == false
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 #[derive(Default)]
 pub struct Controller;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn handle(_: &AppHandle, _: &str, _: Option<Plan>, _: Option<Value>) -> Result<Value, String> {
-    Err("仅支持 Windows 桌面端".into())
+    Err("此平台暂不支持 sing-box 托管".into())
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn choose_app(_: &AppHandle) -> Result<Option<String>, String> {
-    Err("仅支持 Windows 桌面端".into())
+    Err("此平台暂不支持 sing-box 托管".into())
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn shutdown(_: &AppHandle) -> Result<(), &'static str> {
     Ok(())
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn monitor(_: AppHandle) {}
