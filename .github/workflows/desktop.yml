@@ -1,0 +1,78 @@
+name: Desktop
+
+on:
+  push:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-26]
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: rustup show active-toolchain
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            src-tauri/target/debug
+            src-tauri/target/release
+          key: desktop-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'src-tauri/Cargo.lock') }}
+      - run: npm ci
+      - run: npm test
+      - if: runner.os == 'macOS'
+        run: node scripts/prepare-mac.mjs
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - if: runner.os == 'macOS'
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --bin netdock -- --ignored mac_line_probe mac_loopback_switch
+      - if: runner.os == 'macOS'
+        run: npm run build:mac
+      - if: runner.os == 'Windows'
+        run: npm run build:desktop
+
+      - name: Verify and launch macOS app
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          app=src-tauri/target/release/bundle/macos/NetDock.app
+          codesign --verify --deep --strict "$app"
+          "$app/Contents/Resources/core/sing-box" version
+          "$app/Contents/MacOS/netdock" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          sleep 8
+          kill -0 "$pid"
+
+      - name: Verify and launch Windows app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $built = Get-FileHash src-tauri/target/debug/netdock.exe
+          if ((Get-FileHash netdock.exe).Hash -ne $built.Hash) {
+            throw "Published executable differs from build output"
+          }
+          $app = Start-Process -FilePath ./netdock.exe -PassThru
+          try {
+            if ($app.WaitForExit(8000)) {
+              throw "NetDock exited during startup with code $($app.ExitCode)"
+            }
+          } finally {
+            if (!$app.HasExited) { $app.CloseMainWindow() | Out-Null }
+          }
