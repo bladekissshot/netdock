@@ -329,7 +329,7 @@ pub fn start(_: &Path, config: &Value, tun: bool, _: [u16; 2]) -> Result<Running
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::singbox::{fallback, manage, system};
+    use crate::singbox::{fallback, manage, proxifier, system};
     use serde_json::json;
 
     #[test]
@@ -342,6 +342,9 @@ mod tests {
             .join(uuid::Uuid::new_v4().to_string());
         let result = (|| {
             let (source, mut plan) = storage::migrate(&origin, &root)?;
+            if source.template["splitProxy"] == true {
+                proxifier::read(&origin, &mut plan)?;
+            }
             system::normalize(&mut plan)?;
             assert!(!plan.system_proxy && !plan.tun && !plan.clear_proxy);
             for tun in [false, true] {

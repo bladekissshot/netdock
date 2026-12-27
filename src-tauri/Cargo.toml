@@ -23,6 +23,7 @@ cc = "1"
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 security-framework = "3"
+quick-xml = { version = "0.42", features = ["serialize"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 rfd = { version = "0.15", default-features = false }

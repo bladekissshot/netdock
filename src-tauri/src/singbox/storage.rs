@@ -135,6 +135,15 @@ pub fn initial(source: &Snapshot) -> Result<Plan, String> {
         plan.port = 20808;
         plan.isp_port = 20809;
     }
+    #[cfg(target_os = "macos")]
+    if source.template["splitProxy"] == true {
+        plan.isp = source.catalog["defaultNode"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        plan.port = 20808;
+        plan.isp_port = 20809;
+    }
     #[cfg(windows)]
     {
         plan.apps = source.catalog["apps"]

@@ -5,6 +5,8 @@
 
 ## macOS（Apple Silicon）
 
+使用 v2rayN 7.25.6、独立住宅代理和 Proxifier 时，点击「导入本机 v2rayN 和分流规则」会读取当前用户的 v2rayN 目录与相邻 LocalProxyRouting 目录，转换符合该布局的双进程代理链和 PPX 规则。首次导入使用 20808 / 20809，应用 TUN 与系统代理保持关闭。核对导入结果后再切换服务。
+
 在项目根目录执行 `npm ci` 和 `npm run build:mac`。产物位于 `src-tauri/target/release/bundle/macos/NetDock.app`，使用本机临时签名。构建会下载并校验官方 sing-box 1.13.14 darwin-arm64，随包内核标记的最低系统为 macOS 26。关闭窗口后可从菜单栏或 Dock 重新打开。
 
 - **OpenConnect** 使用 Homebrew 前缀 `/opt/homebrew` 或 `/usr/local` 下的 `bin/openconnect` 和 `etc/vpnc/vpnc-script`。已有外部 CLI 时只显示状态。新方案默认手动连接，使用本地证书文件。方案和可选的静态密码存入登录钥匙串。程序或网络脚本变更后需重新保存方案。内网探测配置可放在 `~/Library/Application Support/app.netdock.desktop/intranet.local.json`，格式见下文。

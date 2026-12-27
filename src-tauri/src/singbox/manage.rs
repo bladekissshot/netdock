@@ -1225,7 +1225,12 @@ pub fn handle(
             #[cfg(target_os = "macos")]
             let (source, mut defaults) = storage::migrate(&origin, &dir)?;
             #[cfg(target_os = "macos")]
-            system::normalize(&mut defaults)?;
+            {
+                if action == "import" && source.template["splitProxy"] == true {
+                    super::proxifier::read(&origin, &mut defaults)?;
+                }
+                system::normalize(&mut defaults)?;
+            }
             let config = compile(&source, &defaults)?;
             runtime::check(&storage::exe(&dir), &config)?;
             storage::commit(&dir, &source, &defaults)?;

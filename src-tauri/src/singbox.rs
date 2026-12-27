@@ -1,4 +1,6 @@
 mod model;
+#[cfg(target_os = "macos")]
+mod proxifier;
 pub use model::*;
 #[cfg(not(any(windows, target_os = "macos")))]
 use {serde_json::Value, tauri::AppHandle};

@@ -322,9 +322,10 @@ function Source({ found, request }: { found: boolean; request: (action: 'import'
     <h3><Import size={16}/>{found ? '读取本机订阅与规则' : '选择本机配置来源'}</h3>
     {macOS ? <p>选择包含 profile.json、plan.json 和 assets 的 NetDock 目录，或兼容的 v2rayN 数据目录。系统代理和 TUN 默认关闭。</p>
       : <p>从已有的 v2rayN 安装中读取订阅、节点、代理链和当前路由方案。保留原文件和正在运行的客户端。</p>}
+    {macOS && found && <p>本机导入会读取 v2rayN 和相邻 LocalProxyRouting 目录中的 iproyal.json、Office-Residential-Split.ppx。选择目录可单独导入代理方案。请核对迁移后的进程和域名规则。</p>}
     <p className="sb-risk"><ShieldAlert size={15}/>导入后订阅链接和节点凭据将以明文保存在本机。请勿分享配置文件。</p>
     <div className="sb-row">
-      {(!macOS || found) && <button className="secondary" onClick={() => request('import')}>{macOS ? '导入本机 v2rayN' : '自动查找并导入'}</button>}
+      {(!macOS || found) && <button className="secondary" onClick={() => request('import')}>{macOS ? '导入本机 v2rayN 和分流规则' : '自动查找并导入'}</button>}
       <button className="link" onClick={() => request('choose')}><FolderOpen size={15}/>{macOS ? '选择配置目录' : '选择 v2rayN.exe'}</button>
     </div>
   </div>
@@ -341,7 +342,7 @@ function Settings({ view, draft, update }: { view: BoxView; draft: Plan; update:
     </div>
     <div className="sb-row"><p>两个入口均支持 HTTP 和 SOCKS5。</p>
       <button className="link" onClick={() => update({ port: 20808, ispPort: 20809 })}>填入旁路端口</button>
-      <button className="link" onClick={() => update({ port: 10808, ispPort: 10809 })}>填入原端口</button>
+      <button className="link" onClick={() => update({ port: 10808, ispPort: macOS ? 10818 : 10809 })}>填入原端口</button>
     </div>
     <div className="sb-insecure">
       <Toggle label="手动连接时允许使用跳过证书验证的线路" enabled={draft.acceptInsecure} change={acceptInsecure => update({ acceptInsecure })}/>

@@ -352,16 +352,30 @@ pub fn read(dir: &Path) -> Result<Snapshot> {
             routing_archive.push(json!({"id":id,"name":name,"active":active,"rules":parsed}));
         }
     }
-    let (landing, group) = resolve_chain(&profiles, &core)?;
-    let template = template(dir, &core, &landing.outbound)?;
+    let (landing_id, isp_source, isp_filter, template) = match resolve_chain(&profiles, &core) {
+        Ok((landing, group)) => (
+            landing.id.clone(),
+            string(&group.extra["SubChildItems"])?.to_owned(),
+            string(&group.extra["Filter"])?.to_owned(),
+            template(dir, &core, &landing.outbound)?,
+        ),
+        #[cfg(target_os = "macos")]
+        Err(_)
+            if !profiles.iter().any(|p| matches!(p.kind, 101 | 102))
+                && super::system::source().as_deref() == Some(dir) =>
+        {
+            split_profile(dir, &core, current, &mut profiles)?
+        }
+        Err(error) => return Err(error),
+    };
     let mut snapshot = Snapshot {
         catalog: Value::Null,
         oc_domains: Vec::new(),
         subscriptions,
         default_node: current.to_owned(),
-        isp_source: string(&group.extra["SubChildItems"])?.to_owned(),
-        isp_filter: string(&group.extra["Filter"])?.to_owned(),
-        landing: landing.id.clone(),
+        isp_source,
+        isp_filter,
+        landing: landing_id,
         routing_archive,
         template,
         isp: Vec::new(),
@@ -539,6 +553,125 @@ pub fn replace(snapshot: &mut Snapshot, updates: Vec<(String, Vec<Node>)>) -> Re
     Ok(())
 }
 
+// On macOS the second listener can live in a separate launch agent. Rebuild
+// the two hops without keeping either old loopback port as a dependency.
+#[cfg(target_os = "macos")]
+fn split_profile(
+    dir: &Path,
+    core: &Value,
+    current: &str,
+    profiles: &mut [Profile],
+) -> Result<(String, String, String, Value)> {
+    const BAD: &str = "未能还原本机 v2rayN 与独立住宅代理链，保留原配置";
+    let file = dir
+        .parent()
+        .ok_or(BAD)?
+        .join("LocalProxyRouting/iproyal.json");
+    crate::bindings::check_local_file(&file)?;
+    let secondary = read_json(&file)?;
+    let [main] = array(&core["inbounds"])?.as_slice() else {
+        return Err(BAD.into());
+    };
+    let [fixed] = array(&secondary["inbounds"])?.as_slice() else {
+        return Err(BAD.into());
+    };
+    if main["type"] != "mixed"
+        || fixed["type"] != "mixed"
+        || fixed["listen"] != "127.0.0.1"
+        || main["listen_port"] == fixed["listen_port"]
+    {
+        return Err(BAD.into());
+    }
+    let points_to = |v: &Value, listener: &Value| {
+        v["type"] == "socks"
+            && v["server"] == "127.0.0.1"
+            && v["server_port"].as_u64().is_some()
+            && v["server_port"] == listener["listen_port"]
+    };
+    let primary = array(&core["outbounds"])?;
+    let relay = primary.iter().find(|o| points_to(o, fixed)).ok_or(BAD)?;
+    let endpoints = array(&secondary["outbounds"])?;
+    let hop = endpoints.iter().find(|o| points_to(o, main)).ok_or(BAD)?;
+    let landing = endpoints
+        .iter()
+        .find(|o| {
+            o["type"] == "socks"
+                && o["version"] == "5"
+                && o["tag"] == secondary["route"]["final"]
+                && o["detour"] == hop["tag"]
+                && o["server"] != "127.0.0.1"
+                && o["server"].is_string()
+                && o["server_port"].is_number()
+        })
+        .ok_or(BAD)?;
+    let selected = profiles
+        .iter()
+        .find(|p| p.id == current && protocol(&p.outbound).is_some())
+        .ok_or(BAD)?;
+    if !primary.iter().any(|o| {
+        o["tag"] == "proxy"
+            && ["type", "server", "server_port", "password", "uuid"]
+                .iter()
+                .all(|k| o[*k] == selected.outbound[*k])
+    }) {
+        return Err("v2rayN 当前运行配置与选中节点不一致，请先核对".into());
+    }
+    let subscription = selected.subscription.clone();
+    let record = profiles
+        .iter_mut()
+        .find(|p| p.kind == 4 && !p.managed && points_to(&p.outbound, fixed))
+        .ok_or(BAD)?;
+    let mut socks = json!({"type":"socks","version":"5"});
+    for key in ["server", "server_port", "username", "password"] {
+        if let Some(value) = landing.get(key) {
+            socks[key] = value.clone();
+        }
+    }
+    record.outbound = socks;
+    let mut adapted = core.clone();
+    let rules = adapted["route"]["rules"].as_array_mut().ok_or(BAD)?;
+    let pos = rules
+        .iter()
+        .position(|r| r.get("outbound").is_some() && r.get("clash_mode").is_none())
+        .ok_or(BAD)?;
+    let mut priority = vec![json!({"ip_is_private":true,"outbound":"direct"})];
+    for r in array(&secondary["route"]["rules"])? {
+        if r["outbound"] == "direct" && r["domain_suffix"].is_array() {
+            priority.push(json!({"domain_suffix":r["domain_suffix"],"outbound":"direct"}));
+        }
+    }
+    priority.push(json!({"inbound":["fixed"],"outbound":relay["tag"]}));
+    rules.splice(pos..pos, priority);
+    // v2rayN 7.25 emits sing-box 1.14 DNS matchers. Use the 1.13 hosts
+    // response predicate and the system's local resolver for direct lookups.
+    let dns = &mut adapted["dns"];
+    let hosts = array(&dns["servers"])?
+        .iter()
+        .find(|s| s["type"] == "hosts")
+        .map(|s| s["tag"].clone());
+    let last = json!({"server":dns["final"]});
+    let dns_rules = dns["rules"].as_array_mut().ok_or(BAD)?;
+    if dns_rules.last() == Some(&last) {
+        dns_rules.pop();
+    }
+    for rule in dns_rules {
+        if let Some(preferred) = rule.get("preferred_by") {
+            if Some(preferred) != hosts.as_ref() || rule["server"] != *preferred {
+                return Err(BAD.into());
+            }
+            *rule = json!({"server":preferred,"ip_accept_any":true});
+        }
+    }
+    for server in dns["servers"].as_array_mut().ok_or(BAD)? {
+        if server["type"] == "local" {
+            *server = json!({"type":"local","tag":server["tag"]});
+        }
+    }
+    let mut template = route_template(dir, &adapted, string(&relay["tag"])?, "fixed")?;
+    template["splitProxy"] = json!(true);
+    Ok((record.id.clone(), subscription, ".*".into(), template))
+}
+
 // Never forward arbitrary generated inbounds, services, log destinations, config
 // providers or the old controller. Only reuse the active route/DNS semantics.
 fn template(dir: &Path, core: &Value, landing: &Value) -> Result<Value> {
@@ -559,6 +692,10 @@ fn template(dir: &Path, core: &Value, landing: &Value) -> Result<Value> {
     {
         return Err(GROUP.into());
     }
+    route_template(dir, core, isp, fixed_tag)
+}
+
+fn route_template(dir: &Path, core: &Value, isp: &str, fixed_tag: &str) -> Result<Value> {
     let mut route = core["route"].clone();
     if route["final"] != "proxy"
         || route["default_domain_resolver"]["server"]
