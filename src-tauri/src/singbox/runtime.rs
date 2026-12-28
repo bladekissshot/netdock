@@ -29,7 +29,9 @@ use zeroize::Zeroizing;
 mod control;
 mod host;
 mod probe;
-pub(super) use probe::probe_lines;
+#[cfg(test)]
+pub(super) use probe::test_dns_core;
+pub(super) use probe::{probe_lines, ProbeDns};
 pub(super) mod live;
 pub(super) use host::elevate;
 
@@ -361,16 +363,6 @@ pub(super) fn test_udp_relay(exe: &Path, guard: Value) -> Result<(), String> {
         core.child.wait().unwrap();
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub(super) fn test_dns_core(exe: &Path, config: &Value) -> Result<impl Sized, String> {
-    assert!(config["inbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|i| i["listen"] == "127.0.0.1" && i["type"] == "direct" && i["network"] == "udp"));
-    Core::spawn(exe, config, false, false)
 }
 
 pub fn check(exe: &Path, config: &Value) -> Result<(), String> {

@@ -1,7 +1,7 @@
 use super::{
     fallback,
     import::{self, Snapshot},
-    office, runtime, startup, steam, storage, subscriptions, system, Plan,
+    office, runtime, startup, steam, storage, subscriptions, system, tun, Plan,
 };
 use crate::{bindings, oc, BindingAccess};
 use import::pool::{isp_selector, unsafe_tls, Pool, ISP_CHAIN};
@@ -12,7 +12,7 @@ use std::{
     process::Command,
     sync::{atomic::Ordering, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager};
 
@@ -67,8 +67,8 @@ impl Controller {
 struct Active {
     // Pin the expected exit to the running core, even across pending edits and rollback.
     landing_ip: Option<std::net::IpAddr>,
-    #[cfg(windows)]
     id: uuid::Uuid,
+    watch: Option<tun::Watch>,
     sample: startup::Sample,
     running: runtime::Running,
     rules: runtime::live::Session,
@@ -82,6 +82,7 @@ struct State {
     preference: startup::Preference,
     starting: bool,
     startup_error: bool,
+    last_recovery: Option<Instant>,
     source: Option<Snapshot>,
     plan: Plan,
     active: Option<Active>,
@@ -174,7 +175,7 @@ pub(super) fn compile(source: &Snapshot, plan: &Plan) -> Result<Value, String> {
         cfg["route"]["auto_detect_interface"] = json!(true);
         let mut tun = json!({
             "type":"tun","tag":"app-tun",
-            "address":["172.30.254.1/30","fdfe:dcba:9876::1/126"],
+            "address":[format!("{}/30", system::TUN_ADDR),"fdfe:dcba:9876::1/126"],
             "auto_route":true,"strict_route":false,"stack":"mixed",
             "route_exclude_address":vpn.exclude
         });
@@ -185,6 +186,9 @@ pub(super) fn compile(source: &Snapshot, plan: &Plan) -> Result<Value, String> {
     }
     steam::install(&mut cfg, plan)?;
     office::install(&mut cfg, plan, &vpn, &source.oc_domains, &company)?;
+    if plan.tun {
+        tun::install(&mut cfg)?;
+    }
     Ok(cfg)
 }
 
@@ -274,7 +278,7 @@ const CODEX_PACKAGE: &str = r"(?i)\\WindowsApps\\OpenAI\.Codex(_[^\\]+__2p2nqsd0
 use super::web::ISP_WEB_DOMAINS;
 fn web_rules(cfg: &mut Value) -> Result<Vec<Value>, String> {
     let mut priority = vec![
-        json!({"inbound":["app-tun"],"ip_cidr":["172.30.254.2/32","fdfe:dcba:9876::2/128"],"port":53,"action":"hijack-dns"}),
+        json!({"inbound":["app-tun"],"ip_cidr":[format!("{}/32", system::TUN_PEER),"fdfe:dcba:9876::2/128"],"port":53,"action":"hijack-dns"}),
     ];
     // Only selected processes and known browsers reach this TUN sniffer.
     // Explicit CONNECT requests already carry the hostname.
@@ -707,10 +711,8 @@ impl Active {
             };
         }
         if !changes.is_empty() {
-            #[cfg(windows)]
-            {
-                self.id = uuid::Uuid::new_v4();
-            }
+            self.id = uuid::Uuid::new_v4();
+            self.watch = Some(tun::Watch::default());
             if !matches!(action, "provider" | "ispBypass") {
                 self.sample = startup::begin(plan.port);
             }
@@ -798,13 +800,62 @@ impl State {
             self.notice = "系统代理已被外部更改，当前不再标记为已接管。".into();
         }
     }
+    // Use only the running snapshot. A saved draft or refreshed subscription
+    // must never be activated by a failed health check.
+    fn recover(&mut self, app: &AppHandle, dir: &Path) -> Result<(), String> {
+        let Some(active) = &mut self.active else {
+            return Ok(());
+        };
+        if exiting(app) || !self.preference.auto_connect || !active.plan.tun {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        if crate::codex::busy(app)
+            || (active.plan.codex_isp && !crate::codex::in_company_mode() && active.running.alive())
+        {
+            return Err("Codex 会话受保护，已暂停自动重建 TUN".into());
+        }
+        let now = Instant::now();
+        if self
+            .last_recovery
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(300))
+        {
+            return Err("TUN 短时间内重复异常，请手动检查网络".into());
+        }
+        if (active.plan.system_proxy || active.plan.clear_proxy)
+            && !system::matches_plan(dir, &active.plan)
+        {
+            return Err("系统代理已变更，已暂停自动重建 TUN".into());
+        }
+        let plan = active.plan.clone();
+        let cfg = active.config.clone();
+        let ip = active.landing_ip;
+        self.last_recovery = Some(now);
+        self.stop_for(dir, Some(&plan))?;
+        if exiting(app) {
+            system::restore(dir)?;
+            return Ok(());
+        }
+        if let Err(error) = self.launch(dir, plan, &cfg, ip) {
+            system::restore(dir)?;
+            return Err(error);
+        }
+        self.notice = "TUN 自检异常，已按原运行方案重建并通过自检".into();
+        Ok(())
+    }
     fn stop(&mut self, dir: &Path) -> Result<(), String> {
+        if let Some(active) = &mut self.active {
+            active.watch = None;
+        }
         self.stop_for(dir, None)
     }
     fn stop_for(&mut self, dir: &Path, next: Option<&Plan>) -> Result<(), String> {
         let clean =
             next.is_some_and(|plan| system::matches_plan(dir, plan)) || system::restore(dir)?;
         if let Some(active) = &mut self.active {
+            // If the host takes longer than the stop timeout, a late exit
+            // must not be interpreted as a crash and undo the user's stop.
+            active.watch = None;
             active.running.stop()?;
         }
         self.active = None;
@@ -826,12 +877,13 @@ impl State {
         let mut live = config.clone();
         let rules = runtime::live::Session::prepare(dir, &mut live)?;
         let mut ipv6 = fallback::Session::prepare(&mut live, &plan)?;
-        let mut running = runtime::start(
-            &storage::exe(dir),
-            &live,
-            plan.tun,
-            [plan.port, plan.isp_port],
-        )?;
+        let exe = storage::exe(dir);
+        let ports = [plan.port, plan.isp_port];
+        let mut running = if plan.tun {
+            tun::start(&exe, &mut live, ports)?
+        } else {
+            runtime::start(&exe, &live, false, ports)?
+        };
         if (plan.system_proxy || plan.clear_proxy) && !system::matches_plan(dir, &plan) {
             if let Err(err) = system::apply(dir, &plan) {
                 let _ = running.stop();
@@ -843,8 +895,8 @@ impl State {
         }
         self.active = Some(Active {
             landing_ip,
-            #[cfg(windows)]
             id: uuid::Uuid::new_v4(),
+            watch: Some(tun::Watch::default()),
             ipv6,
             sample: startup::begin(plan.port),
             running,
@@ -915,6 +967,7 @@ impl State {
             return Err(e);
         }
         self.startup_error = false;
+        self.last_recovery = None;
         self.plan = plan;
         self.missing = Value::Null;
         Ok(())
@@ -1081,7 +1134,13 @@ pub fn handle(
     }
     let dir = root(app)?;
     state.init(&dir);
-    state.reconcile(&dir);
+    // Let the monitor handle a crashed TUN even if a status poll wins the race.
+    if !matches!(action, "view" | "status")
+        || !state.preference.auto_connect
+        || !state.active.as_ref().is_some_and(|a| a.plan.tun)
+    {
+        state.reconcile(&dir);
+    }
     if state.starting && !matches!(action, "view" | "status" | "disableStartup") {
         return Err("sing-box 正在自动连接，请稍后再操作".into());
     }
@@ -1136,13 +1195,13 @@ pub fn handle(
             }
             let selection: Selection = serde_json::from_value(group.ok_or("请选择测试线路")?)
                 .map_err(|_| "测试参数无效")?;
-            let (out, targets) = state
-                .source
-                .as_ref()
-                .ok_or(NO_SOURCE)?
-                .probe_paths(&selection.ids, selection.landing.as_deref())?;
+            let source = state.source.as_ref().ok_or(NO_SOURCE)?;
+            let (out, targets) =
+                source.probe_paths(&selection.ids, selection.landing.as_deref())?;
+            let dns = runtime::ProbeDns::from_template(&source.template);
             drop(state);
-            let results = runtime::probe_lines(&storage::exe(&dir), out, &targets, startup::https)?;
+            let results =
+                runtime::probe_lines(&storage::exe(&dir), out, &targets, dns, startup::https)?;
             return Ok(json!(results));
         }
         "view" | "status" => {}
@@ -1152,6 +1211,9 @@ pub fn handle(
                 return Err(NO_SOURCE.into());
             }
             state.preference.save(&dir, enable)?;
+            if let Some(active) = state.active.as_mut() {
+                active.watch = Some(tun::Watch::default());
+            }
             if !enable {
                 state.starting = false
             }
@@ -1467,11 +1529,61 @@ pub fn monitor(app: AppHandle) {
         }
         loop {
             thread::sleep(Duration::from_secs(2));
-            if let Ok(mut state) = c.0.try_lock() {
-                state.reconcile(&dir);
-            };
+            if exiting(&app) {
+                continue;
+            }
+            monitor_tun(&app, c.inner(), &dir);
         }
     });
+}
+
+fn monitor_tun(app: &AppHandle, controller: &Controller, dir: &Path) {
+    let Ok(mut state) = controller.0.try_lock() else {
+        return;
+    };
+    let auto = state.preference.auto_connect;
+    let Some(active) = state.active.as_mut() else {
+        return;
+    };
+    if auto && active.plan.tun && active.watch.is_some() {
+        let failed = if active.running.alive() {
+            if !active.watch.as_mut().is_some_and(|w| w.due(Instant::now())) {
+                state.reconcile(dir);
+                return;
+            }
+            // Do not hold the controller across socket timeouts. Discard
+            // results after stop, replacement, node change or opt-out.
+            let id = active.id;
+            let ports = [active.plan.port, active.plan.isp_port];
+            drop(state);
+            let ok = tun::check(ports);
+            let Ok(current) = controller.0.try_lock() else {
+                return;
+            };
+            state = current;
+            if !state.preference.auto_connect || exiting(app) {
+                return;
+            }
+            let Some(active) = state.active.as_mut().filter(|a| a.id == id) else {
+                return;
+            };
+            let Some(watch) = &mut active.watch else {
+                return;
+            };
+            !active.running.alive() || watch.failed(ok)
+        } else {
+            true
+        };
+        if failed {
+            if let Err(e) = state.recover(app, dir) {
+                state.reconcile(dir);
+                state.startup_error = state.active.is_none();
+                state.notice = format!("TUN 自动恢复未完成：{e}");
+                return;
+            }
+        }
+    }
+    state.reconcile(dir);
 }
 
 pub fn shutdown(app: &AppHandle) -> Result<(), &'static str> {
@@ -1630,7 +1742,8 @@ mod tests {
         let primary = source.catalog["landings"][0]["id"].as_str().unwrap();
         let sample = |ids: &[String], landing| {
             let (out, targets) = source.probe_paths(ids, landing)?;
-            runtime::probe_lines(&storage::exe(&dir), out, &targets, startup::https)
+            let dns = runtime::ProbeDns::from_template(&source.template);
+            runtime::probe_lines(&storage::exe(&dir), out, &targets, dns, startup::https)
         };
         let proxy = if plan.node.is_empty() {
             source.catalog["defaultNode"].as_str().unwrap().to_owned()
@@ -2403,6 +2516,7 @@ mod tests {
                 active: Some(Active {
                     landing_ip: None,
                     id: uuid::Uuid::new_v4(),
+                    watch: Some(tun::Watch::default()),
                     sample: Default::default(),
                     running: core,
                     rules: session,
@@ -2503,6 +2617,7 @@ mod tests {
         let mut active = Active {
             landing_ip: source.landing_ip(&cfg),
             id: uuid::Uuid::new_v4(),
+            watch: Some(tun::Watch::default()),
             ipv6: None,
             sample: Default::default(),
             running: runtime::start(&exe, &cfg, false, [plan.port, plan.isp_port])?,
@@ -2679,8 +2794,12 @@ mod tests {
             for tun in [false, true] {
                 plan.route_mode = mode.into();
                 plan.tun = tun;
-                let cfg = compile(&snapshot, &plan)?;
-                runtime::check(&exe, &cfg)?;
+                let mut cfg = compile(&snapshot, &plan)?;
+                fallback::check(&exe, &cfg, &plan)?;
+                if tun {
+                    super::tun::use_gvisor(&mut cfg)?;
+                    fallback::check(&exe, &cfg, &plan)?;
+                }
                 println!("OK {mode} tun={tun}");
             }
         }

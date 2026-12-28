@@ -28,6 +28,9 @@ use winreg::{
 // listener (including command-line tools launched by the Codex API profile).
 pub const MANAGED_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 
+pub(super) const TUN_ADDR: &str = "172.30.254.1";
+pub(super) const TUN_PEER: &str = "172.30.254.2";
+
 #[path = "networking.rs"]
 mod networking;
 pub use networking::*;

@@ -40,6 +40,7 @@ enum Status {
 pub(super) struct Health {
     status: Status,
     pub(super) fallback: bool,
+    no_ipv6_route: bool,
     streak: u8,
     v4: u8,
     v6: u8,
@@ -51,6 +52,7 @@ struct Sample {
     v4: u8,
     v6: u8,
     attempted6: u8,
+    no_ipv6_route: bool,
 }
 
 impl Health {
@@ -62,6 +64,7 @@ impl Health {
                 Status::Checking
             },
             fallback: forced,
+            no_ipv6_route: false,
             streak: 0,
             v4: 0,
             v6: 0,
@@ -75,6 +78,15 @@ impl Health {
             .as_millis() as u64;
         self.v4 = s.v4;
         self.v6 = s.v6;
+        self.no_ipv6_route = s.no_ipv6_route;
+        // A missing physical default is conclusive even when DNS has no AAAA.
+        // Failed route queries and ambiguous interfaces never set this flag.
+        if s.no_ipv6_route && s.v4 >= 2 {
+            self.fallback = true;
+            self.status = Status::Degraded;
+            self.streak = 0;
+            return PERIOD;
+        }
         if s.v6 >= 2 {
             if self.fallback {
                 self.streak += 1;
@@ -187,7 +199,10 @@ async fn round(upstream: u16, excluded: Arc<Vec<IpNet>>) -> Sample {
         let index = ipv6::physical_index(family);
         #[cfg(target_os = "macos")]
         let index = physical_default(family).map(|route| route.map(|(index, _)| index));
-        let Ok(index) = index else {
+        let Ok(Some(index)) = index else {
+            if six && matches!(index, Ok(None)) {
+                sample.no_ipv6_route = true;
+            }
             continue;
         };
         let kind = if six { TYPE::AAAA } else { TYPE::A };
@@ -199,10 +214,7 @@ async fn round(upstream: u16, excluded: Arc<Vec<IpNet>>) -> Sample {
                 let data = dns::lookup(upstream, question, Duration::from_secs(3)).await?;
                 let packet = Packet::parse(&data).ok()?;
                 let ip = *dns::addresses(&packet, kind, &excluded).first()?;
-                let ok = match index {
-                    Some(i) => connect(ip, i).await?,
-                    None => false,
-                };
+                let ok = connect(ip, index).await?;
                 Some((six, ok))
             });
         }
@@ -325,6 +337,7 @@ pub(super) async fn monitor(state: Arc<Mutex<Health>>, port: u16, excluded: Arc<
                 let mut h = state.lock().unwrap_or_else(|e| e.into_inner());
                 h.streak = 0;
                 h.status = Status::Checking;
+                h.no_ipv6_route = false;
                 break;
             }
             remaining -= step;
@@ -340,8 +353,27 @@ mod tests {
             v4,
             v6,
             attempted6: 3,
+            ..Sample::default()
         }
     }
+    #[test]
+    fn missing_route_requires_working_ipv4_then_recovers_normally() {
+        let mut h = Health::new(false);
+        for v4 in [0, 1, 2] {
+            h.record(Sample {
+                v4,
+                no_ipv6_route: true,
+                ..Sample::default()
+            });
+            assert_eq!(h.fallback, v4 >= 2);
+        }
+        assert_eq!(serde_json::to_value(&h).unwrap()["noIpv6Route"], true);
+        assert_eq!(h.record(sample(3, 2)), RETRY);
+        assert!(h.fallback && !h.no_ipv6_route);
+        assert_eq!(h.record(sample(3, 2)), PERIOD);
+        assert!(!h.fallback);
+    }
+
     #[test]
     fn three_failures_then_two_successes() {
         let mut h = Health::new(false);
@@ -371,6 +403,7 @@ mod tests {
                 v4: 3,
                 v6: 0,
                 attempted6: 1,
+                ..Sample::default()
             },
         ] {
             let mut h = Health::new(false);

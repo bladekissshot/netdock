@@ -234,6 +234,19 @@ pub(super) struct VpnRoutes {
     pub split_ready: bool,
 }
 
+// The installed v1 helper always excludes RFC1918. The mixed stack needs
+// its synthetic TCP peer inside an auto-routed range even with that helper.
+pub(super) const TUN_ADDR: &str = "198.18.254.1";
+pub(super) const TUN_PEER: &str = "198.18.254.2";
+
+pub(crate) fn managed_tun_index() -> u32 {
+    unsafe extern "C" {
+        fn nd_tun_index(address: *const c_char) -> u32;
+    }
+    let address = CString::new(TUN_ADDR).unwrap();
+    unsafe { nd_tun_index(address.as_ptr()) }
+}
+
 pub(super) fn vpn_routes(tun: bool) -> Result<VpnRoutes, String> {
     const ERROR: &str = "无法安全识别现有 VPN 路由，请关闭应用 TUN 后重试";
     let mut exclude = vec![
@@ -242,10 +255,12 @@ pub(super) fn vpn_routes(tun: bool) -> Result<VpnRoutes, String> {
         "192.168.0.0/16".into(),
         "fc00::/7".into(),
     ];
+    let managed = managed_tun_index();
+    // A read-only validation may run while the previous release still owns utun.
     unsafe extern "C" {
         fn nd_tun_index(address: *const c_char) -> u32;
     }
-    let managed = unsafe { nd_tun_index(c"172.30.254.1".as_ptr()) };
+    let legacy = unsafe { nd_tun_index(c"172.30.254.1".as_ptr()) };
     let mut vpn = VpnRoutes::default();
     for family in ["inet", "inet6"] {
         let text = route_table(family)?;
@@ -258,9 +273,10 @@ pub(super) fn vpn_routes(tun: bool) -> Result<VpnRoutes, String> {
             if !interface.starts_with("utun") && !interface.starts_with("ppp") {
                 continue;
             }
-            if managed != 0 {
+            if managed != 0 || legacy != 0 {
                 let name = CString::new(interface).map_err(|_| ERROR)?;
-                if unsafe { libc::if_nametoindex(name.as_ptr()) } == managed {
+                let i = unsafe { libc::if_nametoindex(name.as_ptr()) };
+                if i != 0 && (i == managed || i == legacy) {
                     continue;
                 }
             }
@@ -311,6 +327,17 @@ pub(super) fn vpn_routes(tun: bool) -> Result<VpnRoutes, String> {
     exclude.sort();
     exclude.dedup();
     vpn.split_ready = !vpn.office.is_empty();
+    if tun
+        && exclude
+            .iter()
+            .filter_map(|s| s.parse::<ipnet::IpNet>().ok())
+            .any(|n| {
+                n.contains(&TUN_PEER.parse::<std::net::IpAddr>().unwrap())
+                    || n.contains(&TUN_ADDR.parse::<std::net::IpAddr>().unwrap())
+            })
+    {
+        return Err("VPN 路由与应用 TUN 地址冲突".into());
+    }
     vpn.exclude = exclude;
     Ok(vpn)
 }

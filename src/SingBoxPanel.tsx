@@ -51,7 +51,7 @@ const ipv6Modes = { auto: '自动检测', native: '原生双栈', ipv4: '双栈�
 function Ipv6Status({ health }: { health: NonNullable<BoxView['ipv6']> }) {
   const label = {
     checking: 'IPv6 检测中', healthy: 'IPv6 正常', suspect: 'IPv6 异常 · 复核中 ' + health.streak + '/3',
-    degraded: 'IPv6 异常', recovering: 'IPv6 恢复确认中 ' + health.streak + '/2',
+    degraded: health.noIpv6Route ? '无 IPv6 物理默认路由' : 'IPv6 异常', recovering: 'IPv6 恢复确认中 ' + health.streak + '/2',
     unknown: 'IPv6 检测结果不足', forced: '手动模式',
   }[health.status]
   return <div className={'sb-ipv6' + (health.fallback ? ' fallback' : '')} role="status">
@@ -613,7 +613,7 @@ export function SingBox({ record }: { record: (message: string) => void }) {
         <small>{view?.version && 'v' + view.version}{catalog && ' · ' + catalog.groups.length + ' 组 · ' + catalog.nodes.length + ' 个节点'}</small>
       </div>
       {view && (catalog || view.autoConnect) && <button className="sb-auto" role="switch" aria-checked={view.autoConnect}
-        title="下次打开 NetDock 时沿用已保存的方案。线路跳过证书验证时仅提示，不阻止自动连接。开关立即保存。"
+        title="下次启动沿用已保存的方案。TUN 连续两次自检失败时会尝试重建，可能需要管理员授权。线路跳过证书验证时仅提示，不阻止自动连接。开关立即保存。"
         disabled={disabled} onClick={() => request(view.autoConnect ? 'disableStartup' : 'enableStartup')}>
         自动连接<span className="switch"/>
       </button>}
@@ -672,7 +672,7 @@ export function SingBox({ record }: { record: (message: string) => void }) {
               </select>
             </label>
             <small>{!draft.tun ? '开启应用 TUN 后可用。' : draft.ipv6Mode === 'auto'
-              ? '连续 3 轮确认 IPv6 故障且 IPv4 可用时，公网双栈域名改用 IPv4。连续 2 轮恢复后自动切回。'
+              ? 'IPv4 可用且无 IPv6 默认路由时立即降级，其他 IPv6 故障连续 3 轮确认后降级。连续 2 轮恢复后切回。'
               : draft.ipv6Mode === 'native' ? '保留原有 DNS 结果，停止自动检测。' : '仅对 TUN 普通 DNS 生效。保留内网和纯 IPv6 域名。'}</small>
           </div>
           <details className="sb-fold"><summary>{macOS ? 'macOS' : 'Windows'} 系统代理</summary>

@@ -41,7 +41,7 @@ jobs:
         run: node scripts/prepare-mac.mjs
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
       - if: runner.os == 'macOS'
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --bin netdock -- --ignored mac_line_probe mac_loopback_switch
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --bin netdock -- --ignored mac_line_probe mac_loopback_switch local_gateway_probe
       - if: runner.os == 'macOS'
         run: npm run build:mac
       - if: runner.os == 'Windows'

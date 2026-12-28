@@ -38,6 +38,8 @@ mod system;
 #[cfg(windows)]
 mod system;
 #[cfg(any(windows, target_os = "macos"))]
+mod tun;
+#[cfg(any(windows, target_os = "macos"))]
 pub use manage::{choose_app, handle, monitor, shutdown, Controller};
 #[cfg(windows)]
 pub(crate) use manage::{codex_route, with_codex_route, CodexRoute};

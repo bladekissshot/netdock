@@ -16,7 +16,9 @@ use zeroize::Zeroizing;
 mod control;
 #[path = "runtime/probe.rs"]
 mod probe;
-pub(super) use probe::probe_lines;
+#[cfg(test)]
+pub(super) use probe::test_dns_core;
+pub(super) use probe::{probe_lines, ProbeDns};
 #[path = "runtime/live.rs"]
 pub(super) mod live;
 
@@ -367,6 +369,7 @@ mod tests {
             &storage::bundled_core(),
             vec![json!({"type":"direct","tag":"test"})],
             &["test".into(), "test".into(), "test".into()],
+            ProbeDns::default(),
             |port| Some(port.into()),
         )?;
         assert_eq!(samples.len(), 3);
