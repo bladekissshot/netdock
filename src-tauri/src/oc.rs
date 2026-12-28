@@ -35,11 +35,11 @@ mod vault;
 mod windows;
 
 pub type Result<T> = std::result::Result<T, &'static str>;
-const BUSY: &str = "已有 OpenConnect 实例，已保护现有连接，不会重复启动";
+pub(crate) const BUSY: &str = "已有 OpenConnect 实例，已保护现有连接，不会重复启动";
 const CHANGED: &str = "连接方案或程序已变更，请刷新后重新确认";
 const NOT_READY: &str = "请先保存 OpenConnect 连接方案";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
     // Only read the old discriminator to reject retired profiles; never expose it via IPC.
@@ -97,6 +97,7 @@ struct Record {
     #[serde(default)]
     maintain: bool,
     revision: String,
+    #[cfg(windows)]
     fingerprint: [u8; 32],
 }
 
@@ -150,6 +151,8 @@ impl Record {
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Request {
     Status,
+    #[cfg(target_os = "macos")]
+    Authorize,
     Save {
         target: String,
         group: String,
@@ -202,6 +205,7 @@ pub struct View {
     username: Option<String>,
     revision: Option<String>,
     policy: Policy,
+    #[cfg(windows)]
     pinned: bool,
     notice: Option<&'static str>,
     read_only: bool,
@@ -228,7 +232,6 @@ fn dispatch(
     record: Option<&Record>,
     automatic: bool,
     probe: impl FnOnce() -> Result<bool>,
-    fingerprint: impl FnOnce() -> Result<[u8; 32]>,
     launch: impl FnOnce(&Record) -> Result<()>,
 ) -> Result<Option<&'static str>> {
     if automatic && !record.is_some_and(|r| r.automatic) {
@@ -236,12 +239,6 @@ fn dispatch(
     }
     let record = record.ok_or(NOT_READY)?;
     require_idle(probe())?;
-    record.validate_account()?;
-    record.plan.validate()?;
-    record.plan.options.arguments()?;
-    if fingerprint()? != record.fingerprint {
-        return Err(CHANGED);
-    }
     launch(record)?;
     Ok(Some("已提交连接请求，请以客户端认证和隧道状态为准"))
 }
@@ -329,7 +326,7 @@ pub fn handle(_: &tauri::AppHandle, _: Request) -> Result<View> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn sample() -> Record {
+    pub(super) fn sample() -> Record {
         Record {
             plan: Plan {
                 legacy_engine: None,
@@ -344,15 +341,31 @@ mod tests {
             automatic: true,
             maintain: false,
             revision: "first".into(),
+            #[cfg(windows)]
             fingerprint: [7; 32],
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_profiles_keep_their_policy_across_component_updates() {
+        let mut legacy = serde_json::to_value(sample()).unwrap();
+        legacy["fingerprint"] = serde_json::json!([0, 1, 2]);
+        legacy["maintain"] = serde_json::json!(true);
+        let saved: Record = serde_json::from_value(legacy).unwrap();
+        assert_eq!(saved.policy(), Policy::Maintain);
+        assert!(saved.arguments(false).is_ok());
+        assert!(serde_json::to_value(&saved)
+            .unwrap()
+            .get("fingerprint")
+            .is_none());
     }
 
     #[test]
     fn existing_or_unknown_instance_never_reaches_launch_or_validation() {
         for auto in [true, false] {
             for state in [Ok(true), Err("unknown")] {
-                let result = dispatch(Some(&sample()), auto, || state, || panic!(), |_| panic!());
+                let result = dispatch(Some(&sample()), auto, || state, |_| panic!());
                 assert!(result.is_err());
             }
         }
@@ -400,28 +413,18 @@ mod tests {
         assert!(r.arguments(false).is_err());
         assert!(r.arguments(true).is_ok());
         assert_eq!(
-            dispatch(Some(&r), true, || panic!(), || panic!(), |_| panic!()),
+            dispatch(Some(&r), true, || panic!(), |_| panic!()),
             Ok(None)
         );
     }
 
     #[test]
-    fn explicit_opt_in_and_matching_version_are_required() {
+    fn automatic_launch_requires_opt_in_and_edits_require_current_revision() {
         let mut record = sample();
         record.automatic = false;
         assert_eq!(
-            dispatch(Some(&record), true, || panic!(), || panic!(), |_| panic!()),
+            dispatch(Some(&record), true, || panic!(), |_| panic!()),
             Ok(None)
-        );
-        assert_eq!(
-            dispatch(
-                Some(&record),
-                false,
-                || Ok(false),
-                || Ok([8; 32]),
-                |_| panic!()
-            ),
-            Err(CHANGED)
         );
         assert!(check_revision(Some(&record), Some("stale")).is_err());
         assert!(check_revision(Some(&record), None).is_err());
@@ -429,7 +432,6 @@ mod tests {
             Some(&record),
             false,
             || Ok(false),
-            || Ok([7; 32]),
             |r| {
                 assert_eq!(r.arguments(false)?.last(), Some(&r.plan.target));
                 Ok(())
@@ -439,13 +441,26 @@ mod tests {
         .is_some());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    #[ignore = "creates then removes one unique synthetic Windows Credential Manager record"]
+    #[ignore = "creates then removes one unique synthetic system credential"]
     fn isolated_vault_roundtrip() {
         assert!(vault::load().unwrap().is_none());
         let mut fixture = sample();
         vault::store(&mut fixture).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let before = vault::reads();
+            for _ in 0..10 {
+                let status = vault::profile().unwrap().unwrap();
+                assert!(status.account.as_ref().unwrap().password.is_empty());
+                assert_eq!(status.revision, fixture.revision);
+            }
+            assert_eq!(vault::reads(), before);
+            let connection = vault::load().unwrap().unwrap();
+            assert!(connection.validate_account().is_ok());
+            assert_eq!(vault::reads(), before + 1);
+        }
         let first = fixture.revision.clone();
         fixture.automatic = false;
         vault::store(&mut fixture).unwrap();
@@ -468,7 +483,6 @@ mod tests {
             Some(&sample()),
             true,
             || Ok(false),
-            || Ok([7; 32]),
             |_| {
                 attempts += 1;
                 Err("cancelled")

@@ -5,14 +5,18 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{Read, Write},
+    path::{Path, PathBuf},
+};
+#[cfg(windows)]
+use std::{
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
     },
-    path::{Path, PathBuf},
     ptr::null,
 };
 use toml_edit::{value, DocumentMut};
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     MoveFileExW, ReplaceFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
     MOVEFILE_WRITE_THROUGH,
@@ -98,6 +102,9 @@ fn read(path: &Path) -> Result<Bytes> {
 fn backup(path: &Path) -> Result<Option<Bytes>> {
     let dir = path.with_file_name("netdock");
     match fs::symlink_metadata(&dir) {
+        #[cfg(target_os = "macos")]
+        Ok(m) if m.is_dir() => {}
+        #[cfg(windows)]
         Ok(m) if m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         _ => return Err(STORAGE.into()),
@@ -169,7 +176,10 @@ fn subscription(doc: &DocumentMut) -> bool {
                     | "review_model"
                     | "model_context_window"
                     | "model_auto_compact_token_limit"
-            ) || !doc.contains_key(k)
+            ) || (cfg!(target_os = "macos")
+                && k == "forced_login_method"
+                && doc.get(k).and_then(|v| v.as_str()) == Some("chatgpt"))
+                || !doc.contains_key(k)
         })
 }
 
@@ -230,6 +240,10 @@ fn for_subscription(raw: &[u8], port: Option<u16>) -> Result<Bytes> {
     } else if !subscription(&doc) {
         return Err(UNKNOWN.into());
     }
+    #[cfg(target_os = "macos")]
+    {
+        doc["forced_login_method"] = value("chatgpt");
+    }
     doc["model_context_window"] = value(SUBSCRIPTION_CONTEXT_WINDOW);
     tools::configure(&mut doc, port)?;
     render(&doc, raw)
@@ -254,6 +268,23 @@ fn with_common(target: &[u8], live: &[u8], baseline: &[u8]) -> Result<Bytes> {
     render(&doc, live)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn preview_subscription(home: &Path) -> Result<()> {
+    let path = home.join("config.toml");
+    let original = read(&path)?;
+    let saved = backup(&path)?;
+    let current = info(&original, saved.as_ref())?;
+    if current.mode != "api" || (saved.is_some() && !current.backup) {
+        return Err(UNKNOWN.into());
+    }
+    let next = for_subscription(&original, Some(10818))?;
+    let restored = with_common(&original, &next, &for_subscription(&original, Some(10818))?)?;
+    if !subscription(&parse(&next)?) || restored != original || read(&path)? != original {
+        return Err(CONFLICT.into());
+    }
+    Ok(())
+}
+
 fn managed(raw: &[u8]) -> Result<Bytes> {
     let mut doc = parse(raw)?;
     let port = tools::port(&doc)?;
@@ -265,12 +296,40 @@ fn managed(raw: &[u8]) -> Result<Bytes> {
     Ok(Zeroizing::new(doc.to_string().into_bytes()))
 }
 
+#[cfg(target_os = "macos")]
+fn replace(path: &Path, expected: Option<&Bytes>, bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() || bytes.len() as u64 > LIMIT {
+        return Err(STORAGE.into());
+    }
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or(STORAGE)?).map_err(|_| STORAGE)?;
+    tmp.write_all(bytes)
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|_| STORAGE)?;
+    if let Some(old) = expected {
+        let original = File::open(path).map_err(|_| CONFLICT)?;
+        original.try_lock().map_err(|_| CONFLICT)?;
+        if read(path)?.as_slice() != old.as_slice() {
+            return Err(CONFLICT.into());
+        }
+        tmp.persist(path).map_err(|_| STORAGE)?;
+    } else {
+        tmp.persist_noclobber(path).map_err(|_| CONFLICT)?;
+    }
+    if read(path)?.as_slice() != bytes {
+        return Err(CONFLICT.into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
 // Never truncate the live file. ReplaceFileW also carries its Windows ACL to
 // the replacement. Verify the old bytes immediately before swapping.
+#[cfg(windows)]
 fn replace(path: &Path, expected: Option<&Bytes>, bytes: &[u8]) -> Result<()> {
     if bytes.is_empty() || bytes.len() as u64 > LIMIT {
         return Err(STORAGE.into());
@@ -325,6 +384,7 @@ pub enum Target {
     Subscription(u16),
     Api(u16),
 }
+#[cfg(windows)]
 impl Target {
     pub fn port(self) -> u16 {
         match self {
@@ -448,6 +508,13 @@ pinned = true
         fn new(api: &[u8]) -> Self {
             let root =
                 std::env::temp_dir().join(format!("netdock-codex-test-{}", uuid::Uuid::new_v4()));
+            #[cfg(target_os = "macos")]
+            let root = root
+                .parent()
+                .unwrap()
+                .canonicalize()
+                .unwrap()
+                .join(root.file_name().unwrap());
             fs::create_dir(&root).unwrap();
             fs::write(root.join("config.toml"), api).unwrap();
             Self(root)
@@ -499,7 +566,9 @@ pinned = true
         let doc = parse(&raw).unwrap();
         assert_eq!(doc["model_context_window"].as_integer(), Some(872_000));
         for &k in API_KEYS {
-            if !matches!(k, "model_provider" | "model_context_window") {
+            if cfg!(target_os = "macos") && k == "forced_login_method" {
+                assert_eq!(doc[k].as_str(), Some("chatgpt"));
+            } else if !matches!(k, "model_provider" | "model_context_window") {
                 assert!(!doc.contains_key(k));
             }
         }
@@ -653,6 +722,8 @@ pinned = true
         let f = Fixture::new(API.as_bytes());
         let rev = inspect(&f.0).unwrap().revision;
         let writer = File::options().append(true).open(f.config()).unwrap();
+        #[cfg(target_os = "macos")]
+        writer.try_lock().unwrap();
         assert!(switch(&f.0, &rev, Target::Subscription(20809)).is_err());
         drop(writer);
         assert_eq!(fs::read_to_string(f.config()).unwrap(), API);
@@ -682,6 +753,9 @@ pinned = true
     #[test]
     #[ignore = "read only the configured API TOML and simulate transitions in memory"]
     fn local_read_only_preview() -> Result<()> {
+        #[cfg(target_os = "macos")]
+        let root = crate::codex::apple::home()?;
+        #[cfg(windows)]
         let root = std::env::var_os("CODEX_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("USERPROFILE").map(|v| PathBuf::from(v).join(".codex")))

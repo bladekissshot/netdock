@@ -119,6 +119,8 @@ fn office_domains(root: &Path) -> Result<Vec<String>, String> {
 pub fn load(root: &Path) -> Result<(Snapshot, Plan), String> {
     let mut source: Snapshot = read(&root.join(PROFILE))?;
     source.oc_domains = office_domains(root)?;
+    #[cfg(target_os = "macos")]
+    source.apply_pins(root)?;
     import::refresh_catalog(&mut source)?;
     let mut plan: Plan = read(&root.join(PLAN))?;
     import::materialize(&source, &mut plan)?;

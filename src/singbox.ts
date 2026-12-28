@@ -46,7 +46,7 @@ export function boxSummary(): Promise<BoxSummary | null> {
 export type BoxView = BoxSummary & {
   ipv6: {
     status: 'checking' | 'healthy' | 'suspect' | 'degraded' | 'recovering' | 'unknown' | 'forced'
-    fallback: boolean; streak: number; v4: number; v6: number; at: number
+    noIpv6Route?: boolean; fallback: boolean; streak: number; v4: number; v6: number; at: number
   } | null
   ispSites: string[]
   catalog: Catalog | null; plan: Plan; autoConnect: boolean; active: Plan | null

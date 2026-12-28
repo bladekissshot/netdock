@@ -4,7 +4,7 @@ use super::Result;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 
-#[derive(Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     #[default]
@@ -31,7 +31,7 @@ impl Protocol {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum LogLevel {
     #[default]
@@ -40,10 +40,10 @@ enum LogLevel {
     Verbose,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Options {
-    name: String,
+    pub(super) name: String,
     protocol: Protocol,
     interface_name: String,
     reconnect_seconds: u32,

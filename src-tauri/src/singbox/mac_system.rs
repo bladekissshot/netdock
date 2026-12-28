@@ -36,6 +36,15 @@ pub fn default_bypass() -> String {
 }
 
 fn proxy(request: Value) -> Result<Value, String> {
+    if request.get("desired").is_some() {
+        if let Some(response) = crate::macos::daemon::write_proxy(&request)? {
+            return Ok(response);
+        }
+    }
+    native_proxy(request)
+}
+
+pub(crate) fn native_proxy(request: Value) -> Result<Value, String> {
     unsafe extern "C" {
         fn nd_proxy(input: *const c_char) -> *mut c_char;
     }
@@ -50,6 +59,18 @@ fn proxy(request: Value) -> Result<Value, String> {
         libc::free(result.cast());
         value.map_err(|_| ACCESS.into())
     }
+}
+
+pub(super) fn service_name(id: Option<&str>) -> Result<(String, String), String> {
+    let info = native_proxy(id.map_or_else(|| json!({}), |id| json!({"service":id})))?;
+    let name = info["name"]
+        .as_str()
+        .filter(|n| !n.is_empty() && !n.starts_with('-'))
+        .ok_or(ACCESS)?;
+    Ok((
+        info["service"].as_str().ok_or(ACCESS)?.to_owned(),
+        name.to_owned(),
+    ))
 }
 
 fn current() -> Result<Value, String> {
@@ -234,6 +255,19 @@ pub(super) struct VpnRoutes {
     pub split_ready: bool,
 }
 
+// The installed v1 helper always excludes RFC1918. The mixed stack needs
+// its synthetic TCP peer inside an auto-routed range even with that helper.
+pub(super) const TUN_ADDR: &str = "198.18.254.1";
+pub(super) const TUN_PEER: &str = "198.18.254.2";
+
+pub(crate) fn managed_tun_index() -> u32 {
+    unsafe extern "C" {
+        fn nd_tun_index(address: *const c_char) -> u32;
+    }
+    let address = CString::new(TUN_ADDR).unwrap();
+    unsafe { nd_tun_index(address.as_ptr()) }
+}
+
 pub(super) fn vpn_routes(tun: bool) -> Result<VpnRoutes, String> {
     const ERROR: &str = "无法安全识别现有 VPN 路由，请关闭应用 TUN 后重试";
     let mut exclude = vec![
@@ -242,10 +276,12 @@ pub(super) fn vpn_routes(tun: bool) -> Result<VpnRoutes, String> {
         "192.168.0.0/16".into(),
         "fc00::/7".into(),
     ];
+    let managed = managed_tun_index();
+    // A read-only validation may run while the previous release still owns utun.
     unsafe extern "C" {
         fn nd_tun_index(address: *const c_char) -> u32;
     }
-    let managed = unsafe { nd_tun_index(c"172.30.254.1".as_ptr()) };
+    let legacy = unsafe { nd_tun_index(c"172.30.254.1".as_ptr()) };
     let mut vpn = VpnRoutes::default();
     for family in ["inet", "inet6"] {
         let text = route_table(family)?;
@@ -258,9 +294,10 @@ pub(super) fn vpn_routes(tun: bool) -> Result<VpnRoutes, String> {
             if !interface.starts_with("utun") && !interface.starts_with("ppp") {
                 continue;
             }
-            if managed != 0 {
+            if managed != 0 || legacy != 0 {
                 let name = CString::new(interface).map_err(|_| ERROR)?;
-                if unsafe { libc::if_nametoindex(name.as_ptr()) } == managed {
+                let i = unsafe { libc::if_nametoindex(name.as_ptr()) };
+                if i != 0 && (i == managed || i == legacy) {
                     continue;
                 }
             }
@@ -311,6 +348,57 @@ pub(super) fn vpn_routes(tun: bool) -> Result<VpnRoutes, String> {
     exclude.sort();
     exclude.dedup();
     vpn.split_ready = !vpn.office.is_empty();
+    if tun
+        && exclude
+            .iter()
+            .filter_map(|s| s.parse::<ipnet::IpNet>().ok())
+            .any(|n| {
+                n.contains(&TUN_PEER.parse::<std::net::IpAddr>().unwrap())
+                    || n.contains(&TUN_ADDR.parse::<std::net::IpAddr>().unwrap())
+            })
+    {
+        return Err("VPN 路由与应用 TUN 地址冲突".into());
+    }
     vpn.exclude = exclude;
     Ok(vpn)
+}
+
+#[derive(Default)]
+pub(super) struct ListenerHealth {
+    last: Option<std::time::Instant>,
+    missed: bool,
+}
+
+impl ListenerHealth {
+    pub(super) fn failed(&mut self, plan: &Plan, now: std::time::Instant) -> bool {
+        use std::{
+            io::{Read, Write},
+            net::{Ipv4Addr, TcpStream},
+            time::Duration,
+        };
+        if self
+            .last
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(15))
+        {
+            return false;
+        }
+        self.last = Some(now);
+        let ping = |port| -> std::io::Result<bool> {
+            let limit = Duration::from_millis(500);
+            let mut tcp = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), limit)?;
+            tcp.set_read_timeout(Some(limit))?;
+            tcp.set_write_timeout(Some(limit))?;
+            tcp.write_all(&[5, 1, 0])?;
+            let mut response = [0; 2];
+            tcp.read_exact(&mut response)?;
+            Ok(response == [5, 0])
+        };
+        let missed = (plan.tun && !super::mac_dns::healthy())
+            || ![plan.port, plan.isp_port]
+                .into_iter()
+                .all(|port| ping(port).unwrap_or(false));
+        let failed = missed && self.missed;
+        self.missed = missed && !failed;
+        failed
+    }
 }

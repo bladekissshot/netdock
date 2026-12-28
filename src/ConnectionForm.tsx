@@ -62,7 +62,7 @@ export default function ConnectionForm({ initial, disabled, cancel, save }: Prop
       <div className="oc-auth">
         <h3><KeyRound size={16}/>密码与动态码</h3>
         <label className="oc-check"><input type="checkbox" checked={o.remember} onChange={e => update({ remember: e.target.checked })}/>保存静态密码，允许一键连接（Batch mode）</label>
-        <p>{o.remember ? '保存时在 系统安全弹窗输入静态密码，不要附加动态码。' : '仅保存配置和用户名，连接时在 系统安全窗口输入本次密码。'}首次登录或网关要求二次验证时，选「交互登录（动态码）」，按提示输入。免验证期由服务器决定，不保存验证码或种子。</p>
+        <p>{o.remember ? '保存时在 系统安全弹窗输入静态密码，不要附加动态码。' : '仅保存配置和用户名，连接时在 系统安全窗口输入本次密码。'}{macOS ? '已保存密码时点「一键连接」，需要动态码时按提示输入。' : '首次登录或网关要求二次验证时，选「交互登录（动态码）」，按提示输入。'}免验证期由服务器决定，不保存验证码或种子。</p>
       </div>
       <details>
         <summary>证书与身份验证</summary>

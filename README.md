@@ -7,14 +7,23 @@
 
 使用 v2rayN 7.25.6、独立住宅代理和 Proxifier 时，点击「导入本机 v2rayN 和分流规则」会读取当前用户的 v2rayN 目录与相邻 LocalProxyRouting 目录，转换符合该布局的双进程代理链和 PPX 规则。首次导入使用 20808 / 20809，应用 TUN 与系统代理保持关闭。核对导入结果后再切换服务。
 
-在项目根目录执行 `npm ci` 和 `npm run build:mac`。产物位于 `src-tauri/target/release/bundle/macos/NetDock.app`，使用本机临时签名。构建会下载并校验官方 sing-box 1.13.14 darwin-arm64，随包内核标记的最低系统为 macOS 26。关闭窗口后可从菜单栏或 Dock 重新打开。
+在项目根目录执行 `npm ci` 和 `npm run build:mac`。本地构建使用同一个 NetDock 专用签名身份，校验后原子替换 `~/Applications/NetDock.app`，已运行的进程在下次启动时加载新版。CI 保留构建目录下的 App。构建会下载并校验官方 sing-box 1.13.14 darwin-arm64，随包内核标记的最低系统为 macOS 26。关闭窗口后可从菜单栏或 Dock 重新打开。
 
-- **OpenConnect** 使用 Homebrew 前缀 `/opt/homebrew` 或 `/usr/local` 下的 `bin/openconnect` 和 `etc/vpnc/vpnc-script`。已有外部 CLI 时只显示状态。新方案默认手动连接，使用本地证书文件。方案和可选的静态密码存入登录钥匙串。程序或网络脚本变更后需重新保存方案。内网探测配置可放在 `~/Library/Application Support/app.netdock.desktop/intranet.local.json`，格式见下文。
+- **OpenConnect** 使用 Homebrew 前缀 `/opt/homebrew` 或 `/usr/local` 下的 `bin/openconnect` 和 `etc/vpnc/vpnc-script`。已有外部 CLI 时只显示状态。新方案默认手动连接，使用本地证书文件。方案和可选的静态密码存入登录钥匙串。页面显示使用内存里的方案摘要，连接时静默读取已保存的密码。若 macOS 在升级后要求重新授权，请打开 OpenConnect，点「授权钥匙串」，核对应用和条目后选择「始终允许」。常驻版随服务安装和更新 OpenConnect 及网络脚本，连接方案可跨版本复用。内网探测配置可放在 `~/Library/Application Support/app.netdock.desktop/intranet.local.json`，格式见下文。
 - **sing-box** 在「应用中心 → sing-box → 选择配置目录」选择从 Windows 复制的 NetDock `singbox` 目录（含 `profile.json`、`plan.json` 和 `assets/`），或选择包含 `guiConfigs`、`binConfigs` 和 `bin/srss` 的 v2rayN 7.22.x 数据目录。导入会校验并重建本地规则库路径，清除 Windows 进程规则、专用策略和证书风险确认，默认关闭系统代理与 TUN。订阅和节点凭据以明文保存于 `~/Library/Application Support/app.netdock.desktop/singbox/`。
 - **应用分流** 可选择 `.app` 匹配包内进程，或填写进程名、绝对路径。启用 TUN 或发起托管 VPN 连接时会请求管理员授权。系统代理作用于当前 Wi-Fi 或以太网服务，遇到 PAC 或自动发现会停止接管。停止代理时仅在设置仍匹配托管记录时还原。
 - **实时设置** 在「路由规则」搜索、编辑和启停条件，在「节点」切换已载入的机场或 ISP 前置。变更应用于新连接。端口、TUN 和未载入的节点需要重启代理。打开「自动连接」后沿用上次保存的系统代理、路由模式和 TUN 设置。
 - **网络** 启动时读取 macOS 的 utun 和 ppp 分流路由，VPN 网段优先使用对应接口。可在 singbox 目录下的 oc-domains.local.json 补充公司域名后缀。启用 TUN 后可在「高级」选择 IPv6 自动检测、原生双栈或双栈域名仅用 IPv4。
-- **Codex** 在 Mac 上提供公开 CLI 版本查询。下文的公司 API 与订阅切换功能适用于 Windows。
+- **TUN 自检与 DNS** macOS 使用 `198.18.254.1/30`，虚拟对端为 `198.18.254.2`。启动时核对对端路由，通过 TCP 和 UDP 请求本机预设的 DNS 记录。混合协议栈未通过时再试一次 gVisor。自动连接时两次连续自检失败才重建。两种协议栈都不可用时保留普通代理和 ISP 入口。
+- 等待 VPN 路由稳定后，NetDock 通过系统的 `networksetup` 将当前物理服务的 DNS 临时指向 TUN。公司域名优先使用路由指向 VPN 的 DNS。其余查询沿用网站规则，IPv6 自动降级也通过相应线路判断双栈记录。缺少物理 IPv6 默认路由且至少两个 IPv4 探测成功时可直接降级。原 DNS 保存在 `system-dns.restore.json`。守护进程在退出或桌面进程异常结束时恢复仍由 NetDock 管理的设置，外部已修改的设置保持原样。
+- **本机公钥校验** macOS 可从 `singbox/tls-pins.local.json` 加载 AnyTLS 公钥。每个数组项按顺序包含服务器名、端口号、SNI 和 Base64 编码的 SHA-256 SPKI 指纹。只覆盖对应的跳过证书验证线路。公钥发生变化时连接失败，程序不会自动信任新公钥。
+- **Codex** 在 Mac 上进入「应用中心 → Codex」点切换。若客户端正在运行，保持面板打开并在 3 分钟内保存任务、用 ⌘Q 退出 ChatGPT 和 Codex，NetDock 会切换配置并重新打开原客户端。订阅模式要求应用 TUN 和受管系统代理已开启，固定 ISP 出口核验通过。首次登录请按官方客户端提示操作，重开客户端后新建对话。切回公司 API 前确认 VPN 在线。
+
+### macOS 常驻服务
+
+首次启用可在仓库执行 `/usr/bin/python3 -I scripts/install-mac-service.py --authorize`，批准一次系统安装。launchd 在开机时维护系统网络后台，登录启动项在用户登录后打开桌面程序。系统后台按用户和程序签名识别客户端，负责托管 VPN、TUN 及系统代理。桌面端以登录用户身份启动后台安装目录中的固定组件读写 VPN 钥匙串记录，Codex 配置由桌面端管理。已装旧版后台的 Mac 首次打开新版时会在应用内请求升级后台。若 macOS 请求访问已保存的 VPN 方案，选择「始终允许」。后续协议兼容的桌面更新只需退出并重新打开。构建时用 Homebrew OpenSSL 创建本机签名证书，专用构建钥匙串保存私钥，登录钥匙串保存随机生成的解锁密码。
+
+sing-box 的「自动连接」独立启动两个本地入口。OpenConnect 在「手动连接」模式可直接点「一键连接」，选择「常驻时保持连接」后会在外部 OC 退出或网络恢复后继续拨号。睡眠期间系统可暂停网络，唤醒后重新检查内网、隧道及 VPN 路由，必要时请求受管 VPN 重连。手动断开和主动退出仍然生效。
 
 ## 当前进度
 
@@ -23,7 +32,7 @@
 
 ## 应用中心
 
-- 两个平台都托管 OpenConnect 和 sing-box，Windows 还可托管 Codex。v2rayN 仅作为首次导入来源。NetDock 不启动或停止外部代理客户端。
+- 两个平台都托管 OpenConnect、sing-box 和 Codex 配置。v2rayN 仅作为首次导入来源。NetDock 不启动或停止外部代理客户端。
 - 关联项为 Claude Code、Antigravity 和网易 UU。当前支持查询 Codex CLI 和 Claude Code 公开发行版。
 
 ## 换机迁移（Windows 导出，Windows 或 Mac 导入）

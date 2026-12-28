@@ -10,10 +10,57 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(in super::super) struct ProbeDns {
+    servers: Vec<Value>,
+    resolver: Value,
+}
+
+impl ProbeDns {
+    // Nodes can rely on a direct DoH resolver and its bootstrap server. Keep
+    // only that chain: a probe has no managed proxy selector or DNS rules.
+    pub(in super::super) fn from_template(template: &Value) -> Self {
+        let resolver = &template["route"]["default_domain_resolver"];
+        let servers = template["dns"]["servers"].as_array().into_iter().flatten();
+        let mut chain = Vec::new();
+        let mut current = resolver;
+        while !current.is_null() {
+            let Some(tag) = current.as_str().or_else(|| current["server"].as_str()) else {
+                return Self::default();
+            };
+            let Some(server) = servers.clone().find(|s| s["tag"] == tag) else {
+                return Self::default();
+            };
+            if server.get("detour").is_some() || chain.contains(server) {
+                return Self::default();
+            }
+            chain.push(server.clone());
+            current = &server["domain_resolver"];
+        }
+        if chain.is_empty() {
+            return Self::default();
+        }
+        chain.reverse();
+        Self {
+            servers: chain,
+            resolver: resolver.clone(),
+        }
+    }
+}
+
+impl Default for ProbeDns {
+    fn default() -> Self {
+        Self {
+            servers: vec![json!({"type":"local","tag":"local"})],
+            resolver: json!("local"),
+        }
+    }
+}
+
 pub(in super::super) fn probe_lines(
     exe: &Path,
     outbounds: Vec<Value>,
     targets: &[String],
+    dns: ProbeDns,
     sample: fn(u16) -> Option<u64>,
 ) -> Result<Vec<Option<u64>>, String> {
     static BATCH: Mutex<()> = Mutex::new(());
@@ -35,8 +82,8 @@ pub(in super::super) fn probe_lines(
     }
     let cfg = json!({
         "log":{"disabled":true},"inbounds":inbounds,"outbounds":outbounds,
-        "dns":{"servers":[{"type":"local","tag":"local"}]},
-        "route":{"default_domain_resolver":"local","auto_detect_interface":true,"rules":rules}
+        "dns":{"servers":dns.servers},
+        "route":{"default_domain_resolver":dns.resolver,"auto_detect_interface":true,"rules":rules}
     });
     drop(reserved);
     let mut core = spawn_probe(exe, &cfg)?;
@@ -61,4 +108,30 @@ pub(in super::super) fn probe_lines(
             .collect()
     });
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probes_use_the_profile_resolver_and_only_its_direct_dependencies() {
+        let mut template = json!({
+            "route":{"default_domain_resolver":{"server":"direct","strategy":"prefer_ipv4"}},
+            "dns":{"servers":[
+                {"tag":"remote","type":"https","detour":"proxy"},
+                {"tag":"direct","type":"https","domain_resolver":"bootstrap"},
+                {"tag":"bootstrap","type":"udp"}
+            ]}
+        });
+        let dns = ProbeDns::from_template(&template);
+        assert_eq!(dns.resolver, template["route"]["default_domain_resolver"]);
+        assert_eq!(dns.servers.len(), 2);
+        assert_eq!(dns.servers[0]["tag"], "bootstrap");
+        assert_eq!(dns.servers[1]["tag"], "direct");
+        for invalid in ["remote", "direct", "missing"] {
+            template["dns"]["servers"][1]["domain_resolver"] = json!(invalid);
+            assert_eq!(ProbeDns::from_template(&template).resolver, "local");
+        }
+    }
 }

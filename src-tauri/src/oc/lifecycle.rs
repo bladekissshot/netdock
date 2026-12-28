@@ -91,7 +91,11 @@ fn preflight(dir: &Path, bus: &channel::Channel) -> Result<()> {
             bus.revoke(id);
             drain(bus, id, Instant::now() + STOP_TIMEOUT)
         },
-        || platform::instance() == Instance::Idle && crate::network::vpn_active() != Some(false),
+        || {
+            cfg!(windows)
+                && platform::instance() == Instance::Idle
+                && crate::network::vpn_active() != Some(false)
+        },
         |event| bus.push(event),
     )?;
     if bus.current().is_some() || platform::host_present()? {
@@ -132,6 +136,13 @@ pub(super) fn launch(
     record: &Record,
     interactive: bool,
 ) -> Result<()> {
+    #[cfg(windows)]
+    {
+        record.arguments(interactive)?;
+        if platform::fingerprint()? != record.fingerprint {
+            return Err(CHANGED);
+        }
+    }
     let bus = channel::open()?;
     if state.exiting.load(SeqCst) || bus.current().is_some() || platform::host_present()? {
         return Err(BUSY);
@@ -153,8 +164,12 @@ pub(super) fn launch(
         return Ok(());
     }
     bus.revoke(id);
-    bus.push(Event::Blocked);
-    runtime.block();
+    runtime.launch_failed(Instant::now());
+    bus.push(if runtime.phase == Phase::Backoff {
+        Event::Backoff
+    } else {
+        Event::Blocked
+    });
     if !platform::host_present()? {
         bus.clear_stale(id);
         clear(&dir)?;
@@ -244,21 +259,18 @@ fn tick(app: &AppHandle, state: &Controller, bus: &'static channel::Channel) -> 
         return Ok(());
     }
     drop(runtime);
+    #[cfg(windows)]
     if crate::network::vpn_active() != Some(false) {
         return Err("已有活动 VPN 网卡或状态未知，自动连接已暂停，请核对后手动连接");
     }
     // Re-read only when there is an actual launch, never on each polling tick.
-    let saved = vault::load()?.ok_or(CHANGED)?;
+    let saved = vault::profile()?.ok_or(CHANGED)?;
     if saved.policy() != wanted || wanted == Policy::Manual {
         return Err(CHANGED);
     }
-    *notice = dispatch(
-        Some(&saved),
-        true,
-        platform::running,
-        platform::fingerprint,
-        |r| launch(app, state, r, false),
-    )?;
+    *notice = dispatch(Some(&saved), true, platform::running, |r| {
+        launch(app, state, r, false)
+    })?;
     super::controller::minimize_if_requested(app, Some(&saved));
     Ok(())
 }
@@ -271,15 +283,23 @@ pub fn startup(app: AppHandle) {
     let Ok(bus) = channel::open() else {
         return;
     };
-    {
+    loop {
         let Ok(mut notice) = state.notice.lock() else {
             return;
         };
         if state.exiting.load(SeqCst) {
             return;
         }
+        let saved = vault::profile();
+        #[cfg(target_os = "macos")]
+        if matches!(saved, Err(vault::LOCKED)) {
+            *notice = Some(vault::LOCKED);
+            drop(notice);
+            thread::sleep(Duration::from_secs(5));
+            continue;
+        }
+        *notice = None;
         let result = directory(&app).and_then(|dir| preflight(&dir, bus));
-        let saved = vault::load();
         let Ok(mut runtime) = state.runtime.lock() else {
             return;
         };
@@ -297,20 +317,37 @@ pub fn startup(app: AppHandle) {
             *notice = Some(reason);
             bus.push(Event::Blocked);
         }
+        break;
     }
+    #[cfg(target_os = "macos")]
+    let mut recovery_sent = None;
     loop {
         if state.finished.load(SeqCst) {
             return;
         }
         if let Err(reason) = tick(&app, &state, bus) {
             if let Ok(mut runtime) = state.runtime.lock() {
-                if runtime.phase != Phase::Blocked {
+                if !matches!(runtime.phase, Phase::Blocked | Phase::Backoff) {
                     bus.push(Event::StartFailed);
+                    runtime.launch_failed(Instant::now());
                 }
-                runtime.block();
             }
             if let Ok(mut notice) = state.notice.try_lock() {
                 *notice = Some(reason);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(id) = bus.current() {
+            // One recovery per failed probe round, only on our own live session.
+            if state.reachability.status(Some(id)) != super::reachability::Status::Unreachable {
+                recovery_sent = None;
+            } else if recovery_sent != Some(id)
+                && state.runtime.lock().is_ok_and(|runtime| {
+                    runtime.phase == Phase::Managed && runtime.policy == Policy::Maintain
+                })
+            {
+                bus.request_reconnect(id);
+                recovery_sent = Some(id);
             }
         }
         thread::sleep(Duration::from_secs(3));

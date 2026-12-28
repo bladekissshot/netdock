@@ -188,7 +188,22 @@ fn request_exit(app: &AppHandle) {
 
 fn main() {
     #[cfg(target_os = "macos")]
+    macos::daemon::entry();
+    #[cfg(target_os = "macos")]
+    singbox::mac_dns::guard_entry();
+    #[cfg(target_os = "macos")]
     macos::worker();
+    #[cfg(target_os = "macos")]
+    oc::macos::diagnostics();
+    #[cfg(target_os = "macos")]
+    let _desktop_lock = macos::desktop_lock();
+    #[cfg(target_os = "macos")]
+    if let Err(message) = macos::daemon::migrate() {
+        rfd::MessageDialog::new()
+            .set_title("NetDock")
+            .set_description(message)
+            .show();
+    }
     #[cfg(windows)]
     oc::worker();
     #[cfg(windows)]
@@ -205,6 +220,15 @@ fn main() {
         .manage(singbox::Controller::default())
         .manage(codex::Controller::default())
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            {
+                macos::observe_wake();
+                if std::env::args_os().nth(1).as_deref() == Some("--background".as_ref()) {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.hide();
+                    }
+                }
+            }
             singbox::monitor(app.handle().clone());
             let show = MenuItem::with_id(app, "show", "显示 NetDock", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出并断开托管连接", true, None::<&str>)?;

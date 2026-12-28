@@ -40,6 +40,8 @@ fn decode(blob: &[u8]) -> Result<Option<Record>> {
     }
 }
 
+pub(super) use load as profile;
+
 pub(super) fn load() -> Result<Option<Record>> {
     let mut ptr = null_mut();
     // SAFETY: fixed NUL-terminated target; CredRead owns the returned allocation.

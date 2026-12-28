@@ -31,6 +31,8 @@ pub struct Channel {
     stop: AtomicU64,
     permit: AtomicU64,
     retryable: AtomicU64,
+    #[cfg(target_os = "macos")]
+    reconnect: AtomicU64,
     failed_stop: AtomicU64,
     cursor: AtomicU64,
     slots: [Slot; CAP as usize],
@@ -113,6 +115,16 @@ impl Channel {
     }
     pub fn allowed(&self, id: u64) -> bool {
         id != 0 && self.permit.load(SeqCst) == id
+    }
+    #[cfg(target_os = "macos")]
+    pub fn request_reconnect(&self, id: u64) {
+        self.reconnect.store(id, SeqCst);
+    }
+    #[cfg(target_os = "macos")]
+    pub fn take_reconnect(&self, id: u64) -> bool {
+        self.reconnect
+            .compare_exchange(id, 0, SeqCst, SeqCst)
+            .is_ok()
     }
     pub fn recoverable(&self, id: u64) -> bool {
         self.retryable.load(SeqCst) == id

@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 mod control;
 #[path = "runtime/probe.rs"]
 mod probe;
-pub(super) use probe::probe_lines;
+pub(super) use probe::{probe_lines, ProbeDns};
 #[path = "runtime/live.rs"]
 pub(super) mod live;
 
@@ -183,9 +183,23 @@ pub(crate) fn launch(
     let exe = storage::bundled_core();
     if tun {
         // Authorization and stopping the previous TUN can both change the routing table.
-        let exclude = super::system::vpn_routes(true)
+        let mut exclude = super::system::vpn_routes(true)
             .map_err(|_| INVALID)?
             .exclude;
+        // Only exact IPs can be excluded by the offline VPN handoff. Never
+        // install a caller-supplied default route or broad network prefix.
+        let gateways = root.join("oc-gateways.local.json");
+        if gateways.try_exists().map_err(|_| INVALID)? {
+            let ips: Vec<std::net::IpAddr> = storage::read(&gateways).map_err(|_| INVALID)?;
+            if ips.len() > 32 {
+                return Err(INVALID);
+            }
+            for ip in ips {
+                exclude.push(format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }));
+            }
+            exclude.sort();
+            exclude.dedup();
+        }
         config["inbounds"][2]["route_exclude_address"] = serde_json::json!(exclude);
     }
     let controller = control::Controller::prepare(&mut config).map_err(|_| INVALID)?;
@@ -364,12 +378,138 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "read saved plan and test isolated loopback DNS and proxies, never install TUN or system settings"]
+    fn mac_network_preflight() -> Result<(), String> {
+        use super::super::{mac_dns, Ipv6Mode};
+        use std::net::{TcpListener, UdpSocket};
+        let dir = data_root(unsafe { libc::getuid() })?;
+        let (source, mut plan) = storage::load(&dir)?;
+        plan.tun = true;
+        plan.ipv6_mode = Ipv6Mode::Auto;
+        let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
+        let (a, b, d) = (bind(), bind(), bind());
+        plan.port = a.local_addr().unwrap().port();
+        plan.isp_port = b.local_addr().unwrap().port();
+        let addr = d.local_addr().unwrap();
+        let udp = UdpSocket::bind(addr).unwrap();
+        let mut cfg = manage::compile(&source, &plan)?;
+        let (id, name) = system::service_name(None)?;
+        assert_eq!(system::service_name(Some(&id))?.1, name);
+        let _ = mac_dns::servers(&name)?;
+        let core = storage::bundled_core();
+        fallback::check(&core, &cfg, &plan)?;
+        assert!(!super::super::import::pool::unsafe_tls(&cfg));
+        assert!(mac_dns::can_manage(&cfg));
+        assert_eq!(cfg["inbounds"][2]["address"][0], "198.18.254.1/30");
+        assert!(cfg["inbounds"][2]["route_exclude_address"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| !s
+                .as_str()
+                .unwrap()
+                .parse::<ipnet::IpNet>()
+                .unwrap()
+                .contains(&system::TUN_PEER.parse::<std::net::IpAddr>().unwrap())));
+        let mut session = fallback::Session::prepare(&mut cfg, &plan)?.unwrap();
+        check(&core, &cfg)?;
+        cfg["inbounds"][2] =
+            json!({"type":"direct","tag":"app-tun","listen":"127.0.0.1","listen_port":addr.port()});
+        cfg["route"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"inbound":["app-tun"],"action":"hijack-dns"}));
+        cfg["route"]
+            .as_object_mut()
+            .unwrap()
+            .remove("auto_detect_interface");
+        cfg["route"]["default_interface"] = json!("en0");
+        assert!(cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["listen"] == "127.0.0.1" && i["type"] != "tun"));
+        check(&core, &cfg)?;
+        drop((a, b, d, udp));
+        let mut worker = spawn_probe(&core, &cfg)?;
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(100));
+            if mac_dns::probe(addr).is_some() {
+                break;
+            }
+            assert!(worker.child.try_wait().unwrap().is_none(), "core exited");
+        }
+        assert!(mac_dns::probe(addr).is_some(), "TCP/UDP gateway probe");
+        session.start();
+        for _ in 0..100 {
+            if session.view()["at"] != 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let sample = session.view();
+        eprintln!("Auto DNS sample: {sample}");
+        if sample["noIpv6Route"] == true {
+            assert_eq!(sample["fallback"], true);
+        }
+        session.change(Ipv6Mode::Ipv4);
+        thread::sleep(Duration::from_millis(100));
+        let intranet: Value = storage::read(&dir.parent().unwrap().join("intranet.local.json"))?;
+        let company = intranet["https"]
+            .as_str()
+            .ok_or("missing office HTTPS probe")?;
+        for (host, typ, expect) in [
+            ("www.baidu.com", "A", true),
+            ("www.baidu.com", "AAAA", false),
+            ("chatgpt.com", "A", true),
+            ("chatgpt.com", "AAAA", false),
+            (company, "A", true),
+        ] {
+            let r = Command::new("/usr/bin/dig")
+                .args([
+                    "@127.0.0.1",
+                    "-p",
+                    &addr.port().to_string(),
+                    "+short",
+                    "+time=6",
+                    "+tries=1",
+                    host,
+                    typ,
+                ])
+                .output()
+                .unwrap();
+            assert!(r.status.success());
+            let answer = String::from_utf8_lossy(&r.stdout);
+            let ips = answer
+                .lines()
+                .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+                .collect::<Vec<_>>();
+            assert_eq!(!ips.is_empty(), expect, "DNS answers {typ}");
+            if host == company {
+                let vpn = system::vpn_routes(true)?;
+                assert!(ips.iter().any(|ip| vpn
+                    .office
+                    .values()
+                    .flatten()
+                    .filter_map(|n| n.parse::<ipnet::IpNet>().ok())
+                    .any(|n| n.contains(ip))));
+            }
+        }
+        let expected = source.landing_ip(&cfg).ok_or("no ISP exit")?;
+        assert_eq!(system::egress(plan.isp_port), Some(expected));
+        let normal = system::egress(plan.port).ok_or("no proxy exit")?;
+        assert_ne!(normal, expected);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "bundled core with temporary loopback listeners"]
     fn mac_line_probe_releases_ports() -> Result<(), String> {
         let samples = probe_lines(
             &storage::bundled_core(),
             vec![json!({"type":"direct","tag":"test"})],
             &["test".into(), "test".into(), "test".into()],
+            ProbeDns::default(),
             |port| Some(port.into()),
         )?;
         assert_eq!(samples.len(), 3);

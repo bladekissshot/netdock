@@ -1,8 +1,10 @@
 use super::{
     check_revision, dispatch, gateway,
-    platform::{fingerprint, instance, program, running},
-    vault, Account, Controller, Plan, Policy, Record, Request, Result, View, CHANGED, NOT_READY,
+    platform::{instance, program, running},
+    vault, Account, Controller, Plan, Policy, Record, Request, Result, View, NOT_READY,
 };
+#[cfg(windows)]
+use super::{platform::fingerprint, CHANGED};
 use tauri::{AppHandle, Manager};
 
 const FAILED: &str = "未能启动 OpenConnect，请核对权限、程序和配置";
@@ -14,6 +16,7 @@ pub(super) fn view(saved: Option<Record>, notice: Option<&'static str>) -> View 
         installation_error: program().err(),
         policy: saved.as_ref().map(Record::policy).unwrap_or_default(),
         revision: saved.as_ref().map(|r| r.revision.clone()),
+        #[cfg(windows)]
         pinned: saved
             .as_ref()
             .is_some_and(|r| fingerprint() == Ok(r.fingerprint)),
@@ -76,9 +79,26 @@ pub fn handle(app: &AppHandle, request: Request) -> Result<View> {
             ..
         }
     );
+    #[cfg(windows)]
     let mut saved = vault::load()?;
+    #[cfg(target_os = "macos")]
+    let mut saved = match request {
+        Request::Authorize => vault::authorize()?,
+        // Updating policy writes the existing credential back atomically.
+        Request::Policy { .. } => vault::load()?,
+        _ => vault::profile()?,
+    };
     match request {
         Request::Status => (),
+        #[cfg(target_os = "macos")]
+        Request::Authorize => {
+            let policy = saved.as_ref().map(Record::policy).unwrap_or_default();
+            let mut runtime = state.runtime.lock().map_err(|_| FAILED)?;
+            if runtime.phase == super::Phase::Blocked && runtime.owned.is_none() {
+                runtime.configure(policy, true);
+            }
+            *notice = Some("钥匙串已授权");
+        }
         Request::Save {
             target,
             group,
@@ -95,6 +115,7 @@ pub fn handle(app: &AppHandle, request: Request) -> Result<View> {
             };
             plan.validate()?;
             plan.options.arguments()?;
+            #[cfg(windows)]
             let fingerprint = fingerprint()?;
             let mut account = Account {
                 username,
@@ -107,6 +128,7 @@ pub fn handle(app: &AppHandle, request: Request) -> Result<View> {
                 plan,
                 automatic: false,
                 maintain: false,
+                #[cfg(windows)]
                 fingerprint,
                 account: Some(account),
                 revision: String::new(),
@@ -127,6 +149,7 @@ pub fn handle(app: &AppHandle, request: Request) -> Result<View> {
             if enabled && !record.plan.options.remember {
                 return Err("请先授权保存登录凭据");
             }
+            #[cfg(windows)]
             if enabled && fingerprint()? != record.fingerprint {
                 return Err(CHANGED);
             }
@@ -160,7 +183,7 @@ pub fn handle(app: &AppHandle, request: Request) -> Result<View> {
             interactive,
         } => {
             check_revision(saved.as_ref(), Some(&revision))?;
-            *notice = dispatch(saved.as_ref(), false, running, fingerprint, |r| {
+            *notice = dispatch(saved.as_ref(), false, running, |r| {
                 super::lifecycle::launch(app, &state, r, interactive)
             })?;
             if interactive {

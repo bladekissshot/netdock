@@ -29,7 +29,7 @@ use zeroize::Zeroizing;
 mod control;
 mod host;
 mod probe;
-pub(super) use probe::probe_lines;
+pub(super) use probe::{probe_lines, ProbeDns};
 pub(super) mod live;
 pub(super) use host::elevate;
 

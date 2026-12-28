@@ -55,6 +55,8 @@ fn install(cfg: &mut Value, port: u16, upstream: u16) -> Result<(), String> {
         rules[at]["rule_set"] = json!([gate]);
     }
     rules.insert(0, json!({"inbound":["nd-dns-return"],"server":direct}));
+    #[cfg(target_os = "macos")]
+    super::mac_dns::split_queries(rules);
     dns["servers"]
         .as_array_mut()
         .ok_or(FAILED)?

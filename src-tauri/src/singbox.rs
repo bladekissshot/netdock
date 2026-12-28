@@ -7,6 +7,8 @@ use {serde_json::Value, tauri::AppHandle};
 
 #[cfg(any(windows, target_os = "macos"))]
 mod fallback;
+#[cfg(target_os = "macos")]
+pub(crate) mod mac_dns;
 #[cfg(any(windows, target_os = "macos"))]
 mod import;
 #[cfg(windows)]
@@ -19,6 +21,22 @@ mod web;
 pub(crate) use ipv6::worker as ipv6_worker;
 #[cfg(any(windows, target_os = "macos"))]
 mod manage;
+#[cfg(target_os = "macos")]
+pub(crate) use manage::switch_codex;
+#[cfg(target_os = "macos")]
+pub(crate) fn check_takeover() -> Result<u16, String> {
+    let dir = std::path::PathBuf::from(std::env::var_os("HOME").ok_or("缺少用户目录")?)
+        .join("Library/Application Support/app.netdock.desktop/singbox");
+    let (source, mut plan) = storage::load(&dir)?;
+    plan.tun = true;
+    for subscription in [false, true] {
+        manage::mac_codex_apps(&mut plan, subscription);
+        let cfg = manage::compile(&source, &plan)?;
+        fallback::check(&storage::exe(&dir), &cfg, &plan)?;
+    }
+    Ok(plan.isp_port)
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 mod office;
 #[cfg(target_os = "macos")]
@@ -37,6 +55,8 @@ mod subscriptions;
 #[cfg(target_os = "macos")]
 #[path = "singbox/mac_system.rs"]
 mod system;
+#[cfg(target_os = "macos")]
+pub(crate) use system::{managed_tun_index, native_proxy};
 #[cfg(windows)]
 mod system;
 #[cfg(any(windows, target_os = "macos"))]

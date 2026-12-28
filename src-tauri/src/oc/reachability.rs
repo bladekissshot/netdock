@@ -17,8 +17,8 @@ use windows_sys::Win32::System::{
 };
 
 const INITIALIZATION: Duration = Duration::from_secs(10);
-const PERIOD: Duration = Duration::from_secs(300);
-const DEADLINE: Duration = Duration::from_secs(60);
+const PERIOD: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 60 } else { 300 });
+const DEADLINE: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 25 } else { 60 });
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -164,6 +164,8 @@ struct Cache {
     started: Option<Instant>,
     status: Status,
     task: Option<tauri::async_runtime::JoinHandle<()>>,
+    #[cfg(target_os = "macos")]
+    wake: u32,
 }
 impl Cache {
     fn due(
@@ -244,6 +246,20 @@ impl Monitor {
         let Ok(mut cache) = self.0.lock() else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        {
+            let wake = crate::macos::wake_generation();
+            if cache.wake != wake {
+                if let Some(task) = cache.task.take() {
+                    task.abort();
+                }
+                *cache = Cache {
+                    wake,
+                    identity,
+                    ..Cache::default()
+                };
+            }
+        }
         let first = cache.identity != identity || cache.started.is_none();
         if !cache.due(identity, now, |id| {
             if bus.configured(id) {
@@ -296,14 +312,14 @@ impl Monitor {
 mod tests {
     use super::*;
     #[test]
-    fn checks_once_per_five_minutes_and_discards_old_results() {
+    fn checks_once_per_period_and_discards_old_results() {
         let start = Instant::now();
         let mut cache = Cache::default();
         let cli = Some((5, None));
         assert!(!cache.due(None, start, |_| unreachable!()));
         assert!(cache.due(cli, start, |_| unreachable!()));
         cache.finish(start, Status::Connected);
-        for second in 1..300 {
+        for second in 1..PERIOD.as_secs() {
             assert!(!cache.due(cli, start + Duration::from_secs(second), |_| unreachable!()));
         }
         assert_eq!(cache.status, Status::Connected);
@@ -328,8 +344,8 @@ mod tests {
         assert_eq!(cache.status, Status::Initializing);
         assert!(cache.due(cli, at(78), |_| Some(Ready::Tunnel)));
         assert_eq!(cache.status, Status::Checking);
-        assert!(!cache.due(cli, at(377), |_| unreachable!()));
-        assert!(cache.due(cli, at(378), |_| unreachable!()));
+        assert!(!cache.due(cli, at(77) + PERIOD, |_| unreachable!()));
+        assert!(cache.due(cli, at(78) + PERIOD, |_| unreachable!()));
         let quiet = Some((6, Some(21)));
         assert!(!cache.due(quiet, at(380), |_| Some(Ready::Adapter)));
         assert!(cache.due(quiet, at(390), |_| Some(Ready::Adapter)));

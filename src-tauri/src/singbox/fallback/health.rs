@@ -44,6 +44,8 @@ pub(super) struct Health {
     v4: u8,
     v6: u8,
     at: u64,
+    #[cfg(target_os = "macos")]
+    no_ipv6_route: bool,
 }
 
 #[derive(Default, Debug)]
@@ -66,6 +68,8 @@ impl Health {
             v4: 0,
             v6: 0,
             at: 0,
+            #[cfg(target_os = "macos")]
+            no_ipv6_route: false,
         }
     }
     fn record(&mut self, s: Sample) -> u64 {
@@ -75,6 +79,15 @@ impl Health {
             .as_millis() as u64;
         self.v4 = s.v4;
         self.v6 = s.v6;
+        #[cfg(target_os = "macos")]
+        if self.no_ipv6_route && s.v4 >= 2 {
+            // Missing physical route is conclusive even if a DNS server
+            // already omits AAAA. Never downgrade on a general outage.
+            self.fallback = true;
+            self.status = Status::Degraded;
+            self.streak = 0;
+            return PERIOD;
+        }
         if s.v6 >= 2 {
             if self.fallback {
                 self.streak += 1;
@@ -309,10 +322,14 @@ pub(super) async fn monitor(state: Arc<Mutex<Health>>, port: u16, excluded: Arc<
             state.lock().unwrap_or_else(|e| e.into_inner()).streak = 0;
             RETRY
         } else {
-            state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record(sample)
+            #[cfg(target_os = "macos")]
+            let absent = matches!(physical_default(AF_INET6), Ok(None));
+            let mut h = state.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(target_os = "macos")]
+            {
+                h.no_ipv6_route = absent;
+            }
+            h.record(sample)
         };
         let mut remaining = seconds;
         while remaining > 0 {
@@ -341,6 +358,23 @@ mod tests {
             v6,
             attempted6: 3,
         }
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_route_needs_ipv4_and_recovers() {
+        let mut h = Health::new(false);
+        h.no_ipv6_route = true;
+        h.record(Sample::default());
+        assert!(!h.fallback);
+        h.record(Sample {
+            v4: 2,
+            ..Sample::default()
+        });
+        assert!(h.fallback);
+        h.no_ipv6_route = false;
+        assert_eq!(h.record(sample(3, 2)), RETRY);
+        h.record(sample(3, 2));
+        assert!(!h.fallback);
     }
     #[test]
     fn three_failures_then_two_successes() {

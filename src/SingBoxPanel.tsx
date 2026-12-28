@@ -51,11 +51,11 @@ const ipv6Modes = { auto: '自动检测', native: '原生双栈', ipv4: '双栈�
 function Ipv6Status({ health }: { health: NonNullable<BoxView['ipv6']> }) {
   const label = {
     checking: 'IPv6 检测中', healthy: 'IPv6 正常', suspect: 'IPv6 异常 · 复核中 ' + health.streak + '/3',
-    degraded: 'IPv6 异常', recovering: 'IPv6 恢复确认中 ' + health.streak + '/2',
+    degraded: health.noIpv6Route ? '当前网络无 IPv6 默认路由' : 'IPv6 异常', recovering: 'IPv6 恢复确认中 ' + health.streak + '/2',
     unknown: 'IPv6 检测结果不足', forced: '手动模式',
   }[health.status]
   return <div className={'sb-ipv6' + (health.fallback ? ' fallback' : '')} role="status">
-    <Network size={15}/><strong>{label}{health.fallback && ' · 已切换到 IPv4'}</strong>
+    <Network size={15}/><strong>{label}{health.fallback && ' · 双栈域名优先 IPv4'}</strong>
     {health.at > 0 && <><span>直连成功　IPv4 {health.v4}/3　IPv6 {health.v6}/3</span><time>{clock(health.at)}</time></>}
   </div>
 }

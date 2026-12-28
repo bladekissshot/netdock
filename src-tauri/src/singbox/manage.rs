@@ -24,6 +24,7 @@ const NO_SOURCE: &str = "请先导入本机配置，或重新加载有效的 pro
 const DIR: &str = "无法访问 sing-box 本地配置目录";
 
 enum Activation {
+    #[cfg(windows)]
     AutoConnect,
     Explicit,
 }
@@ -70,6 +71,8 @@ struct Active {
     #[cfg(windows)]
     id: uuid::Uuid,
     sample: startup::Sample,
+    #[cfg(target_os = "macos")]
+    dns: Option<super::mac_dns::Guard>,
     running: runtime::Running,
     rules: runtime::live::Session,
     ipv6: Option<fallback::Session>,
@@ -82,6 +85,8 @@ struct State {
     preference: startup::Preference,
     starting: bool,
     startup_error: bool,
+    #[cfg(target_os = "macos")]
+    resume_at: Option<std::time::Instant>,
     source: Option<Snapshot>,
     plan: Plan,
     active: Option<Active>,
@@ -178,6 +183,10 @@ pub(super) fn compile(source: &Snapshot, plan: &Plan) -> Result<Value, String> {
             "auto_route":true,"strict_route":false,"stack":"mixed",
             "route_exclude_address":vpn.exclude
         });
+        #[cfg(target_os = "macos")]
+        {
+            tun["address"][0] = json!(format!("{}/30", system::TUN_ADDR));
+        }
         if cfg!(windows) {
             tun["interface_name"] = json!("NetDock-TUN");
         }
@@ -185,6 +194,10 @@ pub(super) fn compile(source: &Snapshot, plan: &Plan) -> Result<Value, String> {
     }
     steam::install(&mut cfg, plan)?;
     office::install(&mut cfg, plan, &vpn, &source.oc_domains, &company)?;
+    #[cfg(target_os = "macos")]
+    if plan.tun {
+        super::mac_dns::configure(&mut cfg, &vpn)?;
+    }
     Ok(cfg)
 }
 
@@ -273,8 +286,12 @@ const SKYDIVE_SUBSCRIPTION: &str = r"(?i)(^skydive\.exe$|[\\/]resources[\\/]skyd
 const CODEX_PACKAGE: &str = r"(?i)\\WindowsApps\\OpenAI\.Codex(_[^\\]+__2p2nqsd0c76g0|PrimaryRuntime\.v[^\\]+__3k8sg7r9htsxt)\\.+\.exe$";
 use super::web::ISP_WEB_DOMAINS;
 fn web_rules(cfg: &mut Value) -> Result<Vec<Value>, String> {
+    #[cfg(windows)]
+    let peer = "172.30.254.2/32";
+    #[cfg(target_os = "macos")]
+    let peer = format!("{}/32", system::TUN_PEER);
     let mut priority = vec![
-        json!({"inbound":["app-tun"],"ip_cidr":["172.30.254.2/32","fdfe:dcba:9876::2/128"],"port":53,"action":"hijack-dns"}),
+        json!({"inbound":["app-tun"],"ip_cidr":[peer,"fdfe:dcba:9876::2/128"],"port":53,"action":"hijack-dns"}),
     ];
     // Only selected processes and known browsers reach this TUN sniffer.
     // Explicit CONNECT requests already carry the hostname.
@@ -786,6 +803,10 @@ impl State {
             return;
         };
         if !active.running.alive() {
+            #[cfg(target_os = "macos")]
+            if self.preference.auto_connect {
+                self.resume_at = Some(std::time::Instant::now() + Duration::from_secs(5));
+            }
             self.active = None;
             self.notice = match system::restore(dir) {
                 Ok(true) => "托管进程已退出，请检查配置后重新启动".into(),
@@ -799,12 +820,18 @@ impl State {
         }
     }
     fn stop(&mut self, dir: &Path) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            self.resume_at = None;
+        }
         self.stop_for(dir, None)
     }
     fn stop_for(&mut self, dir: &Path, next: Option<&Plan>) -> Result<(), String> {
         let clean =
             next.is_some_and(|plan| system::matches_plan(dir, plan)) || system::restore(dir)?;
         if let Some(active) = &mut self.active {
+            #[cfg(target_os = "macos")]
+            drop(active.dns.take());
             active.running.stop()?;
         }
         self.active = None;
@@ -832,6 +859,29 @@ impl State {
             plan.tun,
             [plan.port, plan.isp_port],
         )?;
+        #[cfg(target_os = "macos")]
+        if plan.tun {
+            let ready = || {
+                (0..4).any(|attempt| {
+                    if attempt > 0 {
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                    super::mac_dns::healthy()
+                })
+            };
+            if !ready() {
+                // Some Darwin networks cannot return mixed-stack TCP NAT.
+                // Retry with userspace TCP once, before publishing system DNS.
+                running.stop()?;
+                live["inbounds"][2]["stack"] = json!("gvisor");
+                running =
+                    runtime::start(&storage::exe(dir), &live, true, [plan.port, plan.isp_port])?;
+                if !ready() {
+                    running.stop()?;
+                    return Err("TUN 网关未通过 TCP 和 UDP 回环检查".into());
+                }
+            }
+        }
         if (plan.system_proxy || plan.clear_proxy) && !system::matches_plan(dir, &plan) {
             if let Err(err) = system::apply(dir, &plan) {
                 let _ = running.stop();
@@ -842,6 +892,8 @@ impl State {
             session.start();
         }
         self.active = Some(Active {
+            #[cfg(target_os = "macos")]
+            dns: None,
             landing_ip,
             #[cfg(windows)]
             id: uuid::Uuid::new_v4(),
@@ -915,6 +967,10 @@ impl State {
             return Err(e);
         }
         self.startup_error = false;
+        #[cfg(target_os = "macos")]
+        {
+            self.resume_at = None;
+        }
         self.plan = plan;
         self.missing = Value::Null;
         Ok(())
@@ -1020,6 +1076,7 @@ impl State {
         Ok(notice.into())
     }
 
+    #[cfg(windows)]
     fn connect_on_open(&mut self, app: &AppHandle, dir: &Path) -> Result<(), String> {
         if !self.starting || self.active.is_some() || exiting(app) {
             return Ok(());
@@ -1136,13 +1193,13 @@ pub fn handle(
             }
             let selection: Selection = serde_json::from_value(group.ok_or("请选择测试线路")?)
                 .map_err(|_| "测试参数无效")?;
-            let (out, targets) = state
-                .source
-                .as_ref()
-                .ok_or(NO_SOURCE)?
-                .probe_paths(&selection.ids, selection.landing.as_deref())?;
+            let source = state.source.as_ref().ok_or(NO_SOURCE)?;
+            let (out, targets) =
+                source.probe_paths(&selection.ids, selection.landing.as_deref())?;
+            let dns = runtime::ProbeDns::from_template(&source.template);
             drop(state);
-            let results = runtime::probe_lines(&storage::exe(&dir), out, &targets, startup::https)?;
+            let results =
+                runtime::probe_lines(&storage::exe(&dir), out, &targets, dns, startup::https)?;
             return Ok(json!(results));
         }
         "view" | "status" => {}
@@ -1153,6 +1210,10 @@ pub fn handle(
             }
             state.preference.save(&dir, enable)?;
             if !enable {
+                #[cfg(target_os = "macos")]
+                {
+                    state.resume_at = None;
+                }
                 state.starting = false
             }
             notice = if enable {
@@ -1278,6 +1339,11 @@ pub fn handle(
                     if exiting(app) {
                         return Err(BUSY.into());
                     }
+                    #[cfg(target_os = "macos")]
+                    {
+                        source.apply_pins(&dir)?;
+                        import::refresh_catalog(&mut source)?;
+                    }
                     let cfg = compile(&source, &saved)?;
                     let missing = if let Some(active) = &state.active {
                         Pool::new(&source)?.missing(&active.config)
@@ -1380,6 +1446,287 @@ pub fn handle(
     Ok(state.view(notice))
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn mac_codex_apps(plan: &mut Plan, subscription: bool) {
+    // Keep the desktop and its helpers ahead of user wildcard rules.
+    let names = [
+        "Codex.app",
+        "ChatGPT.app",
+        "Codex",
+        "Codex Helper*",
+        "ChatGPT",
+    ];
+    plan.apps
+        .retain(|a| !names.iter().any(|name| a.path.eq_ignore_ascii_case(name)));
+    plan.apps.splice(
+        0..0,
+        names.map(|name| super::AppRule {
+            enabled: true,
+            path: name.into(),
+            target: if subscription { "isp" } else { "direct" }.into(),
+        }),
+    );
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn switch_codex(
+    app: &AppHandle,
+    subscription: bool,
+    switch: impl FnOnce(u16) -> Result<crate::codex::profile::Change, String>,
+) -> Result<(), String> {
+    let controller = app.state::<Controller>();
+    let mut state = controller.0.try_lock().map_err(|_| BUSY)?;
+    let dir = root(app)?;
+    state.init(&dir);
+    if state.starting || exiting(app) {
+        return Err(BUSY.into());
+    }
+    let before = state.plan.clone();
+    let mut next = before.clone();
+    let port = if subscription {
+        let active = state
+            .active
+            .as_mut()
+            .ok_or("请先启动 sing-box 和应用 TUN")?;
+        if !active.running.alive()
+            || !active.plan.tun
+            || system::managed_tun_index() == 0
+            || active.plan.isp_bypass
+            || active.plan != before
+            || !active.plan.system_proxy
+            || !system::owned(&dir)
+        {
+            return Err("请先应用已保存的 TUN 和系统代理设置，并取消 ISP 熔断。".into());
+        }
+        let expected = active.landing_ip.ok_or("请先确认 ISP 预期出口")?;
+        if system::egress(before.isp_port) != Some(expected) {
+            return Err("ISP 出口核验失败，已保留公司配置".into());
+        }
+        before.isp_port
+    } else {
+        before.port
+    };
+    mac_codex_apps(&mut next, subscription);
+    let change = switch(port)?;
+    if let Err(error) = state.edit_live(&dir, "apps", next) {
+        change.rollback()?;
+        return Err(error);
+    }
+    if let Err(error) = change.commit() {
+        state.edit_live(&dir, "apps", before)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+impl State {
+    // A stopped plan has no retry deadline. Only startup, an unexpected exit
+    // or a failed listener can schedule a new process.
+    fn resume(&mut self, dir: &Path) -> Result<(), String> {
+        let Some(mut plan) = self.preference.plan(&self.plan) else {
+            return Ok(());
+        };
+        let use_system = plan.system_proxy || plan.clear_proxy;
+        // Binding local ports is independent of committing Wi-Fi preferences.
+        plan.system_proxy = false;
+        plan.clear_proxy = false;
+        self.notice.clear();
+        let mut start = |plan: &Plan| {
+            let source = self.source.as_ref().ok_or(NO_SOURCE)?;
+            let cfg = compile(source, plan)?;
+            let landing = source.landing_ip(&cfg);
+            self.launch(dir, plan.clone(), &cfg, landing)
+        };
+        if let Err(error) = start(&plan) {
+            if !plan.tun {
+                return Err(error);
+            }
+            plan.tun = false;
+            start(&plan)?;
+            self.notice = format!("TUN 暂不可用，已启动普通双入口。{error}");
+        }
+        self.startup_error = false;
+        self.resume_at = None;
+        if !use_system {
+            system::restore(dir)?;
+        }
+        Ok(())
+    }
+
+    fn reconcile_mac(&mut self, dir: &Path, refresh: bool) -> Result<(), String> {
+        if !self.preference.auto_connect {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        if self.active.is_none() && self.resume_at.is_some_and(|at| now >= at) {
+            self.starting = false;
+            self.resume_at = Some(now + Duration::from_secs(10));
+            self.resume(dir)?;
+        }
+        let Some(active) = &mut self.active else {
+            return Ok(());
+        };
+        if refresh && active.plan == self.plan && active.plan.tun {
+            let vpn = system::vpn_routes(true)?;
+            let changed = active.config["inbounds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|entry| entry["tag"] == "app-tun")
+                .is_some_and(|entry| entry["route_exclude_address"] != json!(vpn.exclude));
+            if changed
+                || system::managed_tun_index() == 0
+                || super::mac_dns::resolver_changed(&active.config, &vpn)
+            {
+                let next = self.plan.clone();
+                self.resume_at = Some(now);
+                self.stop_for(dir, Some(&next))?;
+                self.resume(dir)?;
+            }
+        }
+        let active = self.active.as_mut().ok_or(NO_SOURCE)?;
+        if self.plan.system_proxy || self.plan.clear_proxy {
+            if !active.plan.system_proxy && !active.plan.clear_proxy {
+                if !system::matches_plan(dir, &self.plan) {
+                    if !system::restore(dir)? {
+                        self.notice = "系统代理已被外部更改，等待手动确认".into();
+                        return Ok(());
+                    }
+                    system::apply(dir, &self.plan)?;
+                }
+                active.plan.system_proxy = self.plan.system_proxy;
+                active.plan.clear_proxy = self.plan.clear_proxy;
+                if active.plan.tun == self.plan.tun {
+                    self.notice.clear();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn monitor(app: AppHandle) {
+    if tauri::is_dev() {
+        return;
+    }
+    let Ok(dir) = root(&app) else { return };
+    let recovered = super::mac_dns::restore(&dir);
+    {
+        let controller = app.state::<Controller>();
+        let Ok(mut state) = controller.0.lock() else {
+            return;
+        };
+        if let Err(e) = recovered {
+            state.notice = e;
+        }
+        match startup::Preference::load(&dir) {
+            Ok(pref) => state.preference = pref,
+            Err(e) => {
+                state.notice = e;
+                state.startup_error = true;
+            }
+        }
+        if state.preference.auto_connect {
+            state.init(&dir);
+            state.starting = true;
+            state.resume_at = Some(std::time::Instant::now());
+        } else if let Err(e) = system::restore(&dir) {
+            state.notice = e;
+        }
+    }
+    thread::spawn(move || watch(&app, &dir));
+}
+
+fn watch(app: &AppHandle, dir: &Path) {
+    let controller = app.state::<Controller>();
+    #[cfg(target_os = "macos")]
+    let mut network = (crate::macos::wake_generation(), oc::instance());
+    #[cfg(target_os = "macos")]
+    let mut refresh = Some(std::time::Instant::now() + Duration::from_secs(15));
+    #[cfg(target_os = "macos")]
+    let mut health = system::ListenerHealth::default();
+    #[cfg(target_os = "macos")]
+    let mut dns_at = std::time::Instant::now() + Duration::from_secs(16);
+    loop {
+        if exiting(app) {
+            thread::sleep(Duration::from_secs(2));
+            continue;
+        }
+        if let Ok(mut state) = controller.0.try_lock() {
+            state.reconcile(dir);
+            #[cfg(target_os = "macos")]
+            {
+                let now = std::time::Instant::now();
+                let current = (crate::macos::wake_generation(), oc::instance());
+                if current != network {
+                    network = current;
+                    if let Some(a) = state.active.as_mut() {
+                        drop(a.dns.take());
+                    }
+                    refresh = Some(now + Duration::from_secs(15));
+                    dns_at = now + Duration::from_secs(16);
+                }
+                if let Some(a) = state.active.as_mut() {
+                    if a.dns.as_mut().is_some_and(|g| !g.alive()) {
+                        drop(a.dns.take());
+                        dns_at = now + Duration::from_secs(2);
+                    }
+                }
+                let due = refresh.is_some_and(|when| now >= when);
+                if due {
+                    // OC can still be waiting for authentication when the first
+                    // refresh runs. Wait for its split routes before taking DNS.
+                    refresh = None;
+                    if current.1 == oc::Instance::Cli
+                        && state
+                            .active
+                            .as_ref()
+                            .is_some_and(|a| a.plan.tun && !super::mac_dns::has_office(&a.config))
+                    {
+                        refresh = Some(now + Duration::from_secs(10));
+                        dns_at = now + Duration::from_secs(11);
+                    }
+                }
+                if state.preference.auto_connect
+                    && state
+                        .active
+                        .as_ref()
+                        .is_some_and(|a| health.failed(&a.plan, now))
+                {
+                    let next = state.plan.clone();
+                    state.resume_at = Some(now);
+                    if let Err(e) = state.stop_for(dir, Some(&next)) {
+                        state.notice = e;
+                    }
+                }
+                if let Err(e) = state.reconcile_mac(dir, due) {
+                    state.startup_error = state.active.is_none();
+                    state.notice = e;
+                }
+                if now >= dns_at && !exiting(app) {
+                    if let Some(a) = state
+                        .active
+                        .as_mut()
+                        .filter(|a| a.plan.tun && a.dns.is_none())
+                    {
+                        match super::mac_dns::Guard::start(&a.config) {
+                            Ok(guard) => a.dns = Some(guard),
+                            Err(msg) => {
+                                state.notice = msg;
+                                dns_at = now + Duration::from_secs(60);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
+#[cfg(windows)]
 pub fn monitor(app: AppHandle) {
     if tauri::is_dev() {
         return;
@@ -1470,12 +1817,7 @@ pub fn monitor(app: AppHandle) {
                 }
             });
         }
-        loop {
-            thread::sleep(Duration::from_secs(2));
-            if let Ok(mut state) = c.0.try_lock() {
-                state.reconcile(&dir);
-            };
-        }
+        watch(&app, &dir);
     });
 }
 
@@ -1635,7 +1977,8 @@ mod tests {
         let primary = source.catalog["landings"][0]["id"].as_str().unwrap();
         let sample = |ids: &[String], landing| {
             let (out, targets) = source.probe_paths(ids, landing)?;
-            runtime::probe_lines(&storage::exe(&dir), out, &targets, startup::https)
+            let dns = runtime::ProbeDns::from_template(&source.template);
+            runtime::probe_lines(&storage::exe(&dir), out, &targets, dns, startup::https)
         };
         let proxy = if plan.node.is_empty() {
             source.catalog["defaultNode"].as_str().unwrap().to_owned()

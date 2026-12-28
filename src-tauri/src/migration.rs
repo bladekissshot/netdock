@@ -166,10 +166,7 @@ fn import(
             changes.commit(|| Ok(()))
         }
     };
-    #[cfg(windows)]
     app.state::<crate::codex::Controller>().migrate(apply)?;
-    #[cfg(target_os = "macos")]
-    apply()?;
     if MAC && has_proxy {
         notes.push("已通过随包内核校验。请在 sing-box 面板核对端口和线路后手动启动。".into());
     }

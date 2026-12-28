@@ -64,6 +64,52 @@ pub struct Node {
 }
 
 impl Snapshot {
+    // Local trust is specific to the transport endpoint, never a subscription
+    // name or position. A rotated key is a verification failure, not a signal
+    // to retry the same connection with certificate checks disabled.
+    #[cfg(target_os = "macos")]
+    pub(super) fn apply_pins(&mut self, dir: &Path) -> Result<()> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let file = dir.join("tls-pins.local.json");
+        let invalid = "无法读取本机线路公钥";
+        if !file.try_exists().map_err(|_| invalid)? {
+            return Ok(());
+        }
+        let pins: Vec<(String, u16, String, String)> = super::storage::read(&file)?;
+        let mut index = BTreeMap::new();
+        for (server, port, sni, key) in pins {
+            if STANDARD.decode(&key).map_err(|_| invalid)?.len() != 32
+                || index.insert((server, port, sni), key).is_some()
+            {
+                return Err(invalid.into());
+            }
+        }
+        for record in &mut self.nodes {
+            let o = &mut record.outbound;
+            if o["type"] != "anytls" || o["tls"]["insecure"] != true {
+                continue;
+            }
+            let Some(port) = o["server_port"]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+            else {
+                continue;
+            };
+            let endpoint = (
+                string(&o["server"])?.to_owned(),
+                port,
+                o["tls"]["server_name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+            if let Some(key) = index.get(&endpoint) {
+                o["tls"]["certificate_public_key_sha256"] = json!([key]);
+                o["tls"]["insecure"] = json!(false);
+            }
+        }
+        Ok(())
+    }
     // Return only the requested paths. No routing rules, active selectors or
     // fallback to a direct connection belong in a connectivity sample.
     pub(super) fn probe_paths(

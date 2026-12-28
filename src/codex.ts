@@ -22,6 +22,6 @@ export type CodexView = {
   cancellable: boolean
 }
 
-export function codex(action: CodexAction): Promise<CodexView> {
+export function codex(action: CodexAction | 'openChatGPT' | 'openCodex'): Promise<CodexView> {
   return invoke('codex_manage', { action })
 }

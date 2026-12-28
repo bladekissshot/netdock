@@ -4,6 +4,10 @@
 #import <sys/mount.h>
 #import <ifaddrs.h>
 #import <net/if.h>
+#import <unistd.h>
+#import <sys/un.h>
+#import <mach/message.h>
+#import <stdatomic.h>
 #import <arpa/inet.h>
 
 // The running TUN creates its own routes. Exclude that interface when
@@ -62,6 +66,19 @@ char *nd_dialog(int kind, const char *title) {
     return result;
 }
 
+void nd_activate_existing(void) {
+    @autoreleasepool {
+        NSString *identifier = [[NSBundle mainBundle] bundleIdentifier];
+        if (!identifier) return;
+        for (NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:identifier]) {
+            if (app.processIdentifier != getpid() && app.activationPolicy == NSApplicationActivationPolicyRegular) {
+                [app activateWithOptions:NSApplicationActivateAllWindows];
+                break;
+            }
+        }
+    }
+}
+
 // Compare and replace one service's Proxies entity under the preferences lock.
 // Preserve the full settings dictionary, including unknown macOS keys.
 static NSDictionary *proxyOperation(SCPreferencesRef prefs, NSDictionary *request) {
@@ -77,11 +94,12 @@ static NSDictionary *proxyOperation(SCPreferencesRef prefs, NSDictionary *reques
     NSString *type = interface ? (__bridge NSString *)SCNetworkInterfaceGetInterfaceType(interface) : nil;
     BOOL physical = [type isEqualToString:(__bridge NSString *)kSCNetworkInterfaceTypeIEEE80211]
                  || [type isEqualToString:(__bridge NSString *)kSCNetworkInterfaceTypeEthernet];
+    NSString *serviceName = (__bridge NSString *)SCNetworkServiceGetName(service);
     SCNetworkProtocolRef proxy = physical ? SCNetworkServiceCopyProtocol(service, kSCNetworkProtocolTypeProxies) : NULL;
     CFRelease(service);
     if (!proxy) return nil;
     NSDictionary *current = (__bridge NSDictionary *)SCNetworkProtocolGetConfiguration(proxy) ?: @{};
-    NSDictionary *response = @{@"service":serviceID, @"settings":current};
+    NSDictionary *response = @{@"service":serviceID, @"name":serviceName ?: @"", @"settings":current};
     if (request[@"desired"]) {
         if (![current isEqual:request[@"expected"]]) {
             response = @{@"changed":@YES};
@@ -101,8 +119,9 @@ char *nd_proxy(const char *input) {
         if (!request) return NULL;
         AuthorizationRef auth = NULL;
         BOOL write = request[@"desired"] != nil;
-        if (write && AuthorizationCreate(NULL, kAuthorizationEmptyEnvironment, kAuthorizationFlagDefaults, &auth) != errAuthorizationSuccess) return NULL;
-        SCPreferencesRef prefs = write
+        BOOL authorize = write && geteuid() != 0;
+        if (authorize && AuthorizationCreate(NULL, kAuthorizationEmptyEnvironment, kAuthorizationFlagDefaults, &auth) != errAuthorizationSuccess) return NULL;
+        SCPreferencesRef prefs = authorize
             ? SCPreferencesCreateWithAuthorization(NULL, CFSTR("NetDock"), NULL, auth)
             : SCPreferencesCreate(NULL, CFSTR("NetDock"), NULL);
         NSDictionary *result = nil;
@@ -118,4 +137,39 @@ char *nd_proxy(const char *input) {
         NSData *bytes = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
         return bytes ? strndup(bytes.bytes, bytes.length) : NULL;
     }
+}
+
+// Pin the requirement of the administrator-installed service. For local
+// releases this is the NetDock identifier and the exact signing certificate.
+// The requirement comes from our own signed code, never from the caller.
+bool nd_trusted_client(int fd) {
+    @autoreleasepool {
+        audit_token_t token = {};
+        socklen_t length = sizeof(token);
+        if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) != 0 || length != sizeof(token)) return false;
+        NSDictionary *attributes = @{(__bridge NSString *)kSecGuestAttributeAudit:
+            [NSData dataWithBytes:&token length:sizeof(token)]};
+        SecCodeRef peer = NULL;
+        if (SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attributes,
+                                          kSecCSDefaultFlags, &peer) != errSecSuccess) return false;
+        SecCodeRef service = NULL;
+        SecRequirementRef requirement = NULL;
+        bool valid = SecCodeCopySelf(kSecCSDefaultFlags, &service) == errSecSuccess
+            && SecCodeCopyDesignatedRequirement((SecStaticCodeRef)service, kSecCSDefaultFlags,
+                                                &requirement) == errSecSuccess
+            && SecCodeCheckValidity(peer, kSecCSDefaultFlags, requirement) == errSecSuccess;
+        if (requirement) CFRelease(requirement);
+        if (service) CFRelease(service);
+        CFRelease(peer);
+        return valid;
+    }
+}
+
+static _Atomic unsigned int wake_count;
+unsigned int nd_wakes(void) { return atomic_load(&wake_count); }
+
+void nd_observe_wake(void) {
+    [[[NSWorkspace sharedWorkspace] notificationCenter]
+        addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil
+        usingBlock:^(NSNotification *note) { (void)note; atomic_fetch_add(&wake_count, 1); }];
 }

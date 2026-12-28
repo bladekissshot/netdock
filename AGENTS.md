@@ -6,7 +6,7 @@
 
 ## macOS 桌面版交付
 
-在 Apple Silicon Mac 的仓库根目录执行 `npm run build:mac`，用 `codesign --verify --deep --strict src-tauri/target/release/bundle/macos/NetDock.app` 核验签名。随包 sing-box 需要 macOS 26。双平台的启动检查使用干净的 CI 环境，避免触发用户本机的自动连接策略。
+在 Apple Silicon Mac 的仓库根目录执行 `npm run build:mac`，脚本会校验签名并原子替换 `~/Applications/NetDock.app`。用 `codesign --verify --deep --strict "$HOME/Applications/NetDock.app"` 核验签名。本地构建只保留个人应用程序中的 App，用户自行重启生效。随包 sing-box 需要 macOS 26。双平台的启动检查使用干净的 CI 环境，避免触发用户本机的自动连接策略。
 
 ## Windows 桌面版交付
 

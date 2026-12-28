@@ -86,6 +86,32 @@ impl Reconciler {
         self.phase = Phase::Blocked;
     }
 
+    // Do not lose the requested state while a dependency is unavailable.
+    fn retry(&mut self, now: Instant) {
+        let delays = [10, 30, 120];
+        if !cfg!(target_os = "macos") && self.retries >= delays.len() {
+            self.block();
+            return;
+        }
+        self.phase = Phase::Backoff;
+        let delay = delays[self.retries.min(delays.len() - 1)];
+        self.retry_at = Some(now + Duration::from_secs(delay));
+        self.retries = self.retries.saturating_add(1);
+    }
+
+    pub fn launch_failed(&mut self, now: Instant) {
+        if cfg!(target_os = "macos")
+            && self.desired
+            && self.policy == Policy::Maintain
+            && self.owned.is_none()
+            && !self.suspended
+        {
+            self.retry(now);
+        } else {
+            self.block();
+        }
+    }
+
     pub fn observe(
         &mut self,
         now: Instant,
@@ -113,14 +139,8 @@ impl Reconciler {
                 {
                     self.retries = 0;
                 }
-                let delays = [10, 30, 120];
-                if recoverable
-                    && self.retries < delays.len()
-                    && actual == Instance::Idle
-                    && session.is_none()
-                {
-                    self.retry_at = Some(now + Duration::from_secs(delays[self.retries]));
-                    self.retries += 1;
+                if recoverable && actual == Instance::Idle && session.is_none() {
+                    self.retry(now);
                 } else {
                     self.block();
                 }
@@ -134,8 +154,9 @@ impl Reconciler {
             }
         }
         if session.is_some() || actual != Instance::Idle {
-            // An external CLI disappearing must not cause an unexpected handoff.
-            if self.desired {
+            // On Mac a terminal VPN can coexist with a saved maintain policy.
+            // Wait for it to exit, without claiming ownership or starting a second CLI.
+            if self.desired && !(cfg!(target_os = "macos") && self.policy == Policy::Maintain) {
                 self.block();
             }
             self.phase = if actual == Instance::Unknown {
@@ -205,7 +226,11 @@ mod tests {
             );
             assert_eq!(
                 r.observe(Instant::now(), Instance::Idle, None, false),
-                Action::Wait
+                if cfg!(target_os = "macos") {
+                    Action::Launch
+                } else {
+                    Action::Wait
+                }
             );
             assert_eq!(r.owned, None);
         }
@@ -245,7 +270,7 @@ mod tests {
         assert!(!r.desired);
     }
     #[test]
-    fn transient_loss_backs_off_and_unsafe_or_repeated_loss_stops() {
+    fn transient_loss_backs_off_and_unsafe_loss_stops() {
         let mut r = Reconciler::default();
         let mut now = Instant::now();
         r.configure(Policy::Maintain, true);
@@ -257,10 +282,42 @@ mod tests {
         }
         r.launched(2, now);
         assert_eq!(r.observe(now, Instance::Idle, None, true), Action::Wait);
-        assert_eq!(r.phase, Phase::Blocked);
+        if cfg!(target_os = "macos") {
+            assert_eq!(r.phase, Phase::Backoff);
+            assert_eq!(
+                r.observe(now + Duration::from_secs(120), Instance::Idle, None, false),
+                Action::Launch
+            );
+        } else {
+            assert_eq!(r.phase, Phase::Blocked);
+        }
         r.configure(Policy::Maintain, true);
         r.launched(3, now);
         assert_eq!(r.observe(now, Instance::Idle, None, false), Action::Wait);
         assert_eq!(r.phase, Phase::Blocked);
+    }
+
+    #[test]
+    fn service_unavailable_at_login_respects_policy_and_explicit_stop() {
+        let now = Instant::now();
+        let mut r = Reconciler::default();
+        r.configure(Policy::Maintain, true);
+        assert_eq!(r.observe(now, Instance::Idle, None, false), Action::Launch);
+        r.launch_failed(now);
+        assert_eq!(r.observe(now, Instance::Idle, None, false), Action::Wait);
+        let next = r.observe(now + Duration::from_secs(15), Instance::Idle, None, false);
+        assert_eq!(
+            next,
+            if cfg!(target_os = "macos") {
+                Action::Launch
+            } else {
+                Action::Wait
+            }
+        );
+        r.pause();
+        assert_eq!(
+            r.observe(now + Duration::from_secs(90), Instance::Idle, None, false),
+            Action::Wait
+        );
     }
 }

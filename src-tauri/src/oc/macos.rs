@@ -2,7 +2,6 @@ use super::{
     background, channel, diagnostics::Event, require_idle, vault, Account, Instance, Plan, Record,
     Result, BUSY, CHANGED,
 };
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     os::unix::{fs::PermissionsExt, io::OwnedFd, net::UnixStream},
@@ -21,6 +20,15 @@ const FAILED: &str = "未能启动 OpenConnect，请检查权限和安装";
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn installation() -> Result<(PathBuf, PathBuf)> {
+    if crate::macos::daemon::installed() || crate::macos::daemon::is_service() {
+        let base = Path::new(crate::macos::daemon::BASE).join("oc");
+        let exe = base.join("openconnect");
+        let script = base.join("vpnc-script");
+        if exe.is_file() && script.is_file() {
+            return Ok((exe, script));
+        }
+        return Err("NetDock 常驻服务的 VPN 组件缺失，请重新安装");
+    }
     for base in ["/opt/homebrew", "/usr/local"] {
         let exe = Path::new(base).join("bin/openconnect");
         let script = Path::new(base).join("etc/vpnc/vpnc-script");
@@ -36,15 +44,6 @@ fn installation() -> Result<(PathBuf, PathBuf)> {
 
 pub(super) fn program() -> Result<PathBuf> {
     Ok(installation()?.0)
-}
-
-pub(super) fn fingerprint() -> Result<[u8; 32]> {
-    let (exe, script) = installation()?;
-    let mut digest = Sha256::new();
-    for path in [exe, script] {
-        digest.update(Sha256::digest(fs::read(path).map_err(|_| MISSING)?));
-    }
-    Ok(digest.finalize().into())
 }
 
 // Use the kernel accounting name so elevated clients are visible without argv access.
@@ -108,10 +107,10 @@ impl Parent {
 }
 
 pub(super) fn request_launch(record: &Record, interactive: bool, id: u64) -> Result<()> {
-    record.arguments(interactive)?;
     let bus = channel::open()?;
     let current = vault::load()?.ok_or(CHANGED)?;
     super::check_revision(Some(&current), Some(&record.revision))?;
+    let interactive = interactive && !current.plan.options.remember;
     ACTIVE
         .compare_exchange(false, true, SeqCst, SeqCst)
         .map_err(|_| BUSY)?;
@@ -141,50 +140,83 @@ pub(super) fn request_launch(record: &Record, interactive: bool, id: u64) -> Res
 }
 
 pub(super) fn payload(record: &Record) -> Result<Vec<u8>> {
-    serde_json::to_vec(&(
-        &record.plan,
-        &record.validate_account()?.username,
-        record.fingerprint,
-    ))
-    .map_err(|_| FAILED)
+    serde_json::to_vec(&(&record.plan, &record.validate_account()?.username)).map_err(|_| FAILED)
 }
 
-pub(crate) fn launch(bytes: &[u8], streams: [UnixStream; 3]) -> Result<Child> {
+pub(crate) fn prepare(bytes: &[u8], streams: [UnixStream; 3]) -> Result<Command> {
     if unsafe { libc::geteuid() } != 0 {
-        return Err(FAILED);
+        return Err("VPN 后台缺少管理员权限");
     }
-    let (plan, username, expected): (Plan, String, [u8; 32]) =
-        serde_json::from_slice(bytes).map_err(|_| FAILED)?;
+    let (plan, username): (Plan, String) =
+        serde_json::from_slice(bytes).map_err(|_| "VPN 后台无法解析方案")?;
     let mut record = Record {
         plan,
         account: Some(Account {
             username,
             password: String::new(),
         }),
-        fingerprint: expected,
         revision: String::new(),
         automatic: false,
         maintain: false,
     };
-    // Validate the typed plan again as root. Password data arrives only on CLI stdin.
     record.plan.options.remember = false;
     let args = record.arguments(true)?;
     let (exe, script) = installation()?;
-    if fingerprint()? != expected {
-        return Err(CHANGED);
-    }
-    require_idle(running())?;
-    let [input, out, err] = streams.map(|s| Stdio::from(OwnedFd::from(s)));
-    Command::new(exe)
-        .arg(format!("--script={}", script.display()))
-        .args(args)
-        .current_dir("/")
+    let mut cmd = Command::new(exe);
+    cmd.current_dir("/")
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("LC_ALL", "C")
+        .env("LC_ALL", "C");
+    let [input, out, err] = streams.map(|s| Stdio::from(OwnedFd::from(s)));
+    cmd.arg(format!("--script={}", script.display()))
+        .arg("--force-dpd=30")
+        .args(args)
         .stdin(input)
         .stdout(out)
-        .stderr(err)
-        .spawn()
-        .map_err(|_| FAILED)
+        .stderr(err);
+    Ok(cmd)
+}
+
+pub(crate) fn launch(mut cmd: Command) -> Result<Child> {
+    require_idle(running())?;
+    cmd.spawn().map_err(|_| FAILED)
+}
+
+pub(crate) fn authorize_upgrade() -> Result<()> {
+    match vault::profile() {
+        Err(vault::ACCESS) => vault::authorize().map(drop),
+        result => result.map(drop),
+    }
+}
+
+// Read-only diagnostics use the same stored plan and IPC as a real start.
+// No login request, password transmission or interface change occurs here.
+pub(crate) fn diagnostics() {
+    if tauri::is_dev() {
+        return;
+    }
+    let status = match std::env::args().nth(1).as_deref() {
+        Some("--netdock-vault") => vault::worker(),
+        Some("--netdock-keychain-status") => vault::profile().map(drop),
+        Some("--netdock-check-hosts") => (|| -> Result<()> {
+            let record = vault::load()?.ok_or(super::NOT_READY)?;
+            let data = payload(&record)?;
+            println!(
+                "OpenConnect policy={:?} remember={}",
+                record.policy(),
+                record.plan.options.remember
+            );
+            crate::macos::Host::check_authorized_hosts(&data)
+        })(),
+        Some("--netdock-check") => crate::singbox::check_takeover()
+            .and_then(crate::codex::check_takeover)
+            .map_err(|_| "请核对已保存的公司 API 和代理方案"),
+        Some("--netdock-takeover" | "--prepare-netdock-oc") => Err("请从 NetDock 直接连接"),
+        _ => return,
+    };
+    if let Err(error) = status {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
 }

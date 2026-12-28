@@ -16,6 +16,24 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub(crate) mod daemon;
+
+pub(crate) fn wake_generation() -> u32 {
+    unsafe extern "C" {
+        fn nd_wakes() -> u32;
+    }
+    unsafe { nd_wakes() }
+}
+
+pub(crate) fn observe_wake() {
+    unsafe extern "C" {
+        fn nd_observe_wake();
+    }
+    unsafe {
+        nd_observe_wake();
+    }
+}
+
 const SWITCH: &str = "--netdock-mac-host";
 const FAILED: &str = "无法启动受管后台，请检查系统授权和应用安装";
 const LIMIT: usize = 4 * 1024 * 1024;
@@ -43,7 +61,7 @@ impl Drop for SocketDir {
     }
 }
 
-fn peer(socket: &UnixStream) -> io::Result<(u32, i32)> {
+pub(crate) fn peer(socket: &UnixStream) -> io::Result<(u32, i32)> {
     let fd = socket.as_raw_fd();
     let (mut uid, mut gid, mut pid) = (0, 0, 0i32);
     let mut len = size_of_val(&pid) as libc::socklen_t;
@@ -103,57 +121,97 @@ fn launch(path: &Path, elevated: bool) -> io::Result<Child> {
         .spawn()
 }
 
+pub(crate) fn send_payload(stream: &mut UnixStream, data: &[u8]) -> Result<(), &'static str> {
+    if data.len() > LIMIT {
+        return Err("后台配置过大");
+    }
+    stream
+        .write_all(&(data.len() as u32).to_be_bytes())
+        .and_then(|_| stream.write_all(data))
+        .map_err(|_| "发送后台配置失败")
+}
+
+pub(crate) fn receive_payload(stream: &mut UnixStream) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    let mut header = [0; 4];
+    stream.read_exact(&mut header).map_err(|_| FAILED)?;
+    let size = u32::from_be_bytes(header) as usize;
+    if size > LIMIT {
+        return Err(FAILED);
+    }
+    let mut payload = Zeroizing::new(vec![0; size]);
+    stream.read_exact(&mut payload).map_err(|_| FAILED)?;
+    Ok(payload)
+}
+
+fn ack(stream: &mut UnixStream, failure: &'static str) -> Result<(), &'static str> {
+    let mut byte = [0];
+    stream.read_exact(&mut byte).map_err(|_| failure)?;
+    match byte[0] {
+        1 => Ok(()),
+        2 => Err("VPN 进程锁被其他受管实例占用"),
+        3 => Err("VPN 启动参数或组件不可用"),
+        4 => Err("尚有其他 VPN 进程或进程状态不明"),
+        5 => Err("OpenConnect 系统进程启动失败"),
+        6 => Err("sing-box 后台未通过配置和文件校验"),
+        7 => Err("无法打开 VPN 进程锁文件"),
+        _ => Err(failure),
+    }
+}
+
 impl Host {
-    pub fn start(payload: &[u8], job: Job) -> Result<Self, &'static str> {
-        if (tauri::is_dev() && !cfg!(test)) || payload.len() > LIMIT {
-            return Err(FAILED);
-        }
-        let elevated = matches!(job, Job::OpenConnect(_) | Job::SingBox { tun: true });
-        let oc = matches!(job, Job::OpenConnect(_));
-        let dir = Path::new("/private/tmp").join(format!("netdock-{}", uuid::Uuid::new_v4()));
+    fn prepare(oc: Option<&[u8]>, elevated: bool) -> Result<Self, &'static str> {
+        let id = uuid::Uuid::new_v4();
+        let dir = Path::new("/private/tmp").join(format!("netdock-{id}"));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&dir)
-            .map_err(|_| FAILED)?;
+            .map_err(|_| "无法创建后台通信目录")?;
         let dir = SocketDir(dir);
         let path = dir.0.join("control");
-        let listener = UnixListener::bind(&path).map_err(|_| FAILED)?;
+        let listener = UnixListener::bind(&path).map_err(|_| "无法建立后台监听")?;
         listener.set_nonblocking(true).map_err(|_| FAILED)?;
-        let mut launcher = launch(&path, elevated).map_err(|_| FAILED)?;
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let delegated = elevated && daemon::start_host(id)?;
+        let mut launcher = if delegated {
+            None
+        } else {
+            Some(launch(&path, elevated).map_err(|_| "无法发起后台授权")?)
+        };
+        let deadline = Instant::now() + Duration::from_secs(if delegated { 8 } else { 120 });
         let expected_uid = if elevated {
             0
         } else {
             unsafe { libc::geteuid() }
         };
-        let mut pid = (!elevated).then_some(launcher.id() as i32);
+        let mut pid = launcher
+            .as_ref()
+            .filter(|_| !elevated)
+            .map(|p| p.id() as i32);
         let mut accept = || loop {
-            if Instant::now() >= deadline || launcher.try_wait().map_err(|_| FAILED)?.is_some() {
-                return Err(FAILED);
-            }
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let (uid, actual) = peer(&stream).map_err(|_| FAILED)?;
+                    let (uid, actual) = peer(&stream).map_err(|_| "无法识别后台连接进程")?;
                     if uid != expected_uid || *pid.get_or_insert(actual) != actual {
-                        return Err(FAILED);
+                        return Err("后台身份与预期不符");
                     }
-                    // Darwin inherits O_NONBLOCK from the listener. The handshake,
-                    // selector and OpenConnect pipes use blocking read_exact.
                     stream.set_nonblocking(false).map_err(|_| FAILED)?;
                     return Ok(stream);
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(TICK),
-                Err(_) => return Err(FAILED),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if let Some(child) = launcher.as_mut() {
+                        if child.try_wait().map_err(|_| FAILED)?.is_some() {
+                            return Err("授权程序在建立后台连接前退出");
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Err("等待后台通信通道超时");
+                    }
+                    thread::sleep(TICK)
+                }
+                Err(_) => return Err("后台通道接收失败"),
             }
         };
         let result = (|| {
             let mut control = accept()?;
-            // The authorization dialog may have remained open during a quit request.
-            if let Job::OpenConnect(id) = job {
-                if !crate::oc::permitted(id) {
-                    return Err("本次启动已取消");
-                }
-            }
             control
                 .set_write_timeout(Some(Duration::from_secs(10)))
                 .map_err(|_| FAILED)?;
@@ -161,10 +219,8 @@ impl Host {
                 .set_read_timeout(Some(Duration::from_secs(25)))
                 .map_err(|_| FAILED)?;
             control
-                .write_all(&[u8::from(oc)])
-                .and_then(|_| control.write_all(&(payload.len() as u32).to_be_bytes()))
-                .and_then(|_| control.write_all(payload))
-                .map_err(|_| FAILED)?;
+                .write_all(&[u8::from(oc.is_some())])
+                .map_err(|_| "发送后台类型失败")?;
             let mut host = Self {
                 control,
                 selector: None,
@@ -173,10 +229,11 @@ impl Host {
                 stderr: None,
                 status: None,
             };
-            if oc {
+            if let Some(payload) = oc {
                 host.stdin = Some(accept()?);
                 host.stdout = Some(accept()?);
                 host.stderr = Some(accept()?);
+                send_payload(&mut host.control, payload)?;
             } else {
                 let selector = accept()?;
                 let timeout = Some(Duration::from_secs(15));
@@ -184,18 +241,52 @@ impl Host {
                 selector.set_write_timeout(timeout).map_err(|_| FAILED)?;
                 host.selector = Some(selector);
             }
-            let mut ready = [0];
-            host.control.read_exact(&mut ready).map_err(|_| FAILED)?;
-            if ready != [1] {
-                return Err("未确认后台已启动，请检查端口、VPN 状态和系统授权");
-            }
-            host.control.set_nonblocking(true).map_err(|_| FAILED)?;
+            ack(&mut host.control, "后台准备阶段中断")?;
             Ok(host)
         })();
-        thread::spawn(move || {
-            let _ = launcher.wait();
-        });
+        if let Some(mut launcher) = launcher {
+            thread::spawn(move || {
+                let _ = launcher.wait();
+            });
+        }
         result
+    }
+
+    pub(crate) fn check_authorized_hosts(payload: &[u8]) -> Result<(), &'static str> {
+        // Rehearse exactly the production handshake. Drop before activation:
+        // helpers hold no VPN credentials and never modify the route table.
+        let _vpn = Self::prepare(Some(payload), true)?;
+        let _tun = Self::prepare(None, true)?;
+        Ok(())
+    }
+
+    fn activate(mut self, config: Option<&[u8]>) -> Result<Self, &'static str> {
+        self.control.write_all(&[1]).map_err(|_| "后台已离线")?;
+        if let Some(data) = config {
+            send_payload(&mut self.control, data)?;
+        }
+        ack(&mut self.control, "后台未确认子进程启动")?;
+        self.control.set_nonblocking(true).map_err(|_| FAILED)?;
+        Ok(self)
+    }
+
+    pub fn start(payload: &[u8], job: Job) -> Result<Self, &'static str> {
+        if (tauri::is_dev() && !cfg!(test)) || payload.len() > LIMIT {
+            return Err(FAILED);
+        }
+        match job {
+            Job::OpenConnect(id) => {
+                let host = Self::prepare(Some(payload), true)?;
+                if !crate::oc::permitted(id) {
+                    return Err("本次启动已取消");
+                }
+                host.activate(None)
+            }
+            Job::SingBox { tun } => {
+                let host = Self::prepare(None, tun)?;
+                host.activate(Some(payload))
+            }
+        }
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -211,8 +302,39 @@ impl Host {
         Ok(self.status)
     }
 
+    pub(crate) fn reconnect(&mut self) -> bool {
+        self.control.write_all(&[2]).is_ok()
+    }
     pub fn signal(&mut self) -> bool {
         self.control.write_all(&[1]).is_ok()
+    }
+}
+
+// Tauri's notification socket is bound asynchronously. Serialize launches
+// before WebView creation, including launches from a different bundle path.
+pub(crate) fn desktop_lock() -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = std::path::PathBuf::from(std::env::var_os("HOME").expect("缺少用户目录"))
+        .join("Library/Application Support/app.netdock.desktop");
+    std::fs::create_dir_all(&dir).expect("无法创建 NetDock 目录");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join("desktop.lock"))
+        .expect("无法打开 NetDock 单例锁");
+    match file.try_lock() {
+        Ok(()) => file,
+        Err(std::fs::TryLockError::WouldBlock) => {
+            unsafe extern "C" {
+                fn nd_activate_existing();
+            }
+            unsafe { nd_activate_existing() };
+            std::process::exit(0);
+        }
+        Err(std::fs::TryLockError::Error(err)) => panic!("无法锁定 NetDock 实例: {err}"),
     }
 }
 
@@ -250,6 +372,10 @@ fn supervise(path: &Path, parent: i32) -> Result<(), &'static str> {
     if &process_path[..end] != expected.as_os_str().as_encoded_bytes() {
         return Err(FAILED);
     }
+    serve_job(path, parent)
+}
+
+fn serve_job(path: &Path, parent: i32) -> Result<(), &'static str> {
     let connect = || {
         let socket = UnixStream::connect(path).map_err(|_| FAILED)?;
         if peer(&socket).map_err(|_| FAILED)?.1 != parent {
@@ -261,19 +387,16 @@ fn supervise(path: &Path, parent: i32) -> Result<(), &'static str> {
     control
         .set_read_timeout(Some(Duration::from_secs(10)))
         .map_err(|_| FAILED)?;
-    let mut header = [0; 5];
-    control.read_exact(&mut header).map_err(|_| FAILED)?;
-    let size = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
-    if size > LIMIT {
-        return Err(FAILED);
-    }
-    let mut payload = Zeroizing::new(vec![0; size]);
-    control.read_exact(&mut payload).map_err(|_| FAILED)?;
-    control.set_nonblocking(true).map_err(|_| FAILED)?;
-    let oc = header[0] == 1;
-    // Serialize OC launches across desktop sessions, including the final instance check.
-    let _oc_lock = if oc {
+    let mut kind = [0];
+    control.read_exact(&mut kind).map_err(|_| FAILED)?;
+    let oc = kind == [1];
+    let mut lock = None;
+    let mut vpn = None;
+    let mut selector = None;
+    if oc {
         use std::os::unix::fs::OpenOptionsExt;
+        let streams = [connect()?, connect()?, connect()?];
+        let payload = receive_payload(&mut control)?;
         let file = fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -281,22 +404,58 @@ fn supervise(path: &Path, parent: i32) -> Result<(), &'static str> {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open("/private/var/run/app.netdock.desktop.oc.lock")
-            .map_err(|_| FAILED)?;
-        file.try_lock().map_err(|_| FAILED)?;
-        Some(file)
+            .map_err(|_| {
+                let _ = control.write_all(&[7]);
+                FAILED
+            })?;
+        file.try_lock().map_err(|_| {
+            let _ = control.write_all(&[2]);
+            FAILED
+        })?;
+        lock = Some(file);
+        vpn = Some(
+            crate::oc::macos::prepare(&payload, streams).map_err(|error| {
+                let _ = control.write_all(&[3]);
+                error
+            })?,
+        );
     } else {
-        None
-    };
-    let (mut child, ports) = if oc {
-        (
-            crate::oc::macos::launch(&payload, [connect()?, connect()?, connect()?])?,
-            [0; 2],
-        )
+        selector = Some(connect()?);
+    }
+    let _oc_lock = lock;
+    control.write_all(&[1]).map_err(|_| FAILED)?;
+    control
+        .set_read_timeout(Some(Duration::from_secs(360)))
+        .map_err(|_| FAILED)?;
+    let mut go = [0];
+    control.read_exact(&mut go).map_err(|_| FAILED)?;
+    if go != [1] {
+        return Err(FAILED);
+    }
+    control
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|_| FAILED)?;
+    let (mut child, ports) = if let Some(cmd) = vpn {
+        let child = crate::oc::macos::launch(cmd).map_err(|error| {
+            let _ = control.write_all(&[if error == crate::oc::BUSY { 4 } else { 5 }]);
+            error
+        })?;
+        (child, [0; 2])
     } else {
         let uid = peer(&control).map_err(|_| FAILED)?.0;
-        crate::singbox::runtime::launch(&payload, uid, connect()?)?
+        let payload = receive_payload(&mut control)?;
+        crate::singbox::runtime::launch(&payload, uid, selector.ok_or(FAILED)?).map_err(
+            |error| {
+                let _ = control.write_all(&[6]);
+                error
+            },
+        )?
     };
-    drop(payload);
+    if control.set_nonblocking(true).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(FAILED);
+    }
     let ready = oc || crate::singbox::runtime::ready(&mut child, ports);
     let announced = control.write_all(&[u8::from(ready)]).is_ok();
     let mut stopping = !ready || !announced;
@@ -309,8 +468,16 @@ fn supervise(path: &Path, parent: i32) -> Result<(), &'static str> {
             return Ok(());
         }
         if !stopping {
-            match control.read(&mut [0]) {
+            let mut request = [0];
+            match control.read(&mut request) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                Ok(1) if oc && request[0] == 2 => {
+                    // OpenConnect documents SIGUSR2 as a reconnect using
+                    // the current session. Only signal our own unreaped CLI.
+                    unsafe {
+                        libc::kill(child.id() as i32, libc::SIGUSR2);
+                    }
+                }
                 Ok(1) => notify = true,
                 _ => {
                     stopping = true;

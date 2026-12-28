@@ -8,7 +8,7 @@ import { newDraft, protocols, type Draft } from './ocProfile'
 import './openconnect.css'
 
 const instances: Record<Instance, string> = { idle: '无运行实例', gui: '外部 GUI 运行中', cli: 'CLI 运行中', both: '多个客户端运行中', unknown: '状态未知' }
-type Action = { action: 'status' | 'forget' } | { action: 'connect'; interactive: boolean } | { action: 'policy'; policy: Policy } | ({ action: 'save' } & Draft)
+type Action = { action: 'status' | 'authorize' | 'forget' } | { action: 'connect'; interactive: boolean } | { action: 'policy'; policy: Policy } | ({ action: 'save' } & Draft)
 
 function CliRelease() {
   const [result, setResult] = useState('')
@@ -36,8 +36,8 @@ function CliRelease() {
 function Checklist({ state }: { state: ConnectionState }) {
   const installed = state.installationError === null
   return <div className="oc-meta">
-    <span>标准 CLI 安装 <b className={installed ? 'ok' : 'warn'}>{installed ? '已检测' : '未就绪'}</b></span>
-    <span>程序校验 <b>{!state.plan ? '未锁定' : state.pinned ? '与保存时一致' : '未通过'}</b></span>
+    <span>{macOS ? 'OpenConnect' : '标准 CLI 安装'}  <b className={installed ? 'ok' : 'warn'}>{installed ? '已检测' : '未就绪'}</b></span>
+    {!macOS && <span>程序校验 <b>{!state.plan ? '未锁定' : state.pinned ? '与保存时一致' : '未通过'}</b></span>}
     <span>连接方案 <b>{state.plan ? '已保存' : '未配置'}</b></span>
     <span>现有实例 <b>{instances[state.instance]}</b></span>
   </div>
@@ -73,7 +73,7 @@ export function OpenConnect({ record, logs, session, phase, reachability }: {
     setBusy(true)
     setError('')
     try {
-      const request = action.action === 'status' ? action : { ...action, revision: state?.revision ?? null }
+      const request = action.action === 'status' || action.action === 'authorize' ? action : { ...action, revision: state?.revision ?? null }
       const data = await invoke<ConnectionState>('openconnect', { request })
       if (current !== seq.current) return
       observe(data.instance)
@@ -147,19 +147,22 @@ export function OpenConnect({ record, logs, session, phase, reachability }: {
     <button className="link" onClick={logs}>日志</button>
     {managed && <button className="secondary danger" disabled={busy || transitioning} onClick={() => setDisconnecting(session)}>断开连接</button>}
     {state?.plan && !editing && state.instance !== 'cli' && <>
-      <button className={state.plan.options.remember ? 'secondary' : 'primary'} disabled={busy || !canStart} onClick={() => request({ action: 'connect', interactive: true })}>交互登录（动态码）</button>
+      {(!macOS || !state.plan.options.remember) && <button className={state.plan.options.remember ? 'secondary' : 'primary'} disabled={busy || !canStart} onClick={() => request({ action: 'connect', interactive: true })}>交互登录（动态码）</button>}
       {state.plan.options.remember && <button className="primary" disabled={busy || !canStart} onClick={() => request({ action: 'connect', interactive: false })}>一键连接</button>}
     </>}
   </div>
+  const keychainAccess = macOS && (error || state?.notice || '').includes('授权钥匙串')
   const feedback = <>
     {state && !state.readOnly && <div className="oc-policy-summary"><span>策略：{policies[state.policy]}</span><b>{phases[phase]}</b>
       {phase === 'backoff' && <button className="link" disabled={busy} onClick={() => request({ action: 'policy', policy: 'manual' })}>改为手动，取消重试</button>}
       {phase === 'paused' && <span>手动发起一次连接即可恢复。</span>}
-      {phase === 'blocked' && <span>请核对登录、版本与现有连接，手动恢复。</span>}
+      {phase === 'blocked' && <span>请核对登录与现有连接，手动恢复。</span>}
     </div>}
     {managed && disconnecting === session && <div className="oc-confirm"><p>断开 VPN 将中断依赖公司网络的服务。确定继续？</p>
       <button className="secondary" onClick={() => setDisconnecting(null)}>取消</button><button className="secondary danger" onClick={stop}>确认断开</button></div>}
     {state?.instance === 'cli' && !connected && <p>{managed ? '关闭窗口只收起到' + tray + '。彻底退出 NetDock 会先断开这条托管连接。' : '外部连接仅供查看。请保留原客户端或终端。'}</p>}
+    {keychainAccess && <button className="secondary" disabled={busy}
+      onClick={() => request({ action: 'authorize' })}><LockKeyhole size={14}/>授权钥匙串</button>}
     {error ? <p role="alert">{error}</p> : managed && stopNotice ? <p role="status">{stopNotice}</p> : !connected && state?.notice && <p role="status">{state.notice}</p>}
   </>
   return <div className="oc">
@@ -189,16 +192,16 @@ export function OpenConnect({ record, logs, session, phase, reachability }: {
           <h3>运行策略</h3>
           <div className="app-buttons">{(Object.keys(policies) as Policy[]).map(id => <button key={id}
             className={state.policy === id ? 'primary' : 'secondary'} aria-pressed={state.policy === id}
-            disabled={busy || state.readOnly || transitioning || phase === 'stopFailed' || confirm || (id !== 'manual' && (!state.plan?.options.remember || state.installationError !== null || !state.pinned))}
+            disabled={busy || state.readOnly || transitioning || phase === 'stopFailed' || confirm || (id !== 'manual' && (!state.plan?.options.remember || state.installationError !== null || state.pinned === false))}
             onClick={() => {
               if (id === state.policy) { setNextPolicy(null); return }
               if (id === 'maintain') setNextPolicy(id)
               else void request({ action: 'policy', policy: id })
             }}>{policies[id]}</button>)}</div>
-          {nextPolicy && <div className="oc-confirm"><p>启用后，若无外部实例会尝试连接，可能弹出 管理员授权。确定保持连接？</p>
+          {nextPolicy && <div className="oc-confirm"><p>启用后会自动连接并在网络恢复时重试。确定保持连接？</p>
             <button className="secondary" onClick={() => setNextPolicy(null)}>取消</button><button className="primary" disabled={busy || transitioning} onClick={() => request({ action: 'policy', policy: nextPolicy })}>确认启用</button></div>}
-          <p>{state.plan.options.remember ? '启动一次只在下次打开时尝试。保持连接仅在已建立的隧道因网络异常退出后有限重试，遇到认证问题会暂停。' : '启用启动连接或保持连接前，需先授权保存静态密码。'}</p>
-          <p>手动断开会暂停本次自动操作，彻底退出再启动时按已保存策略执行。选择手动不会断开已有连接。外部连接不托管、不补连。</p>
+          <p>{state.plan.options.remember ? macOS ? '选择常驻时保持连接后，NetDock 会在网络恢复时自动重连。' : '启动一次只在下次打开时尝试。保持连接仅在已建立的隧道因网络异常退出后有限重试，遇到认证问题会暂停。' : '启用启动连接或保持连接前，需先授权保存静态密码。'}</p>
+          <p>手动断开会暂停本次自动操作，彻底退出再启动时按已保存策略执行。选择手动不会断开已有连接。{macOS ? '外部连接结束后，常驻模式会自动连接。' : '外部连接不托管、不补连。'}</p>
         </div>
         {managed && <p>若要修改或删除当前方案，请先正常断开托管连接。</p>}
         {confirm ? <div className="app-buttons"><button className="secondary" onClick={() => setConfirm(false)}>取消</button>
@@ -212,9 +215,9 @@ export function OpenConnect({ record, logs, session, phase, reachability }: {
         save={value => request({ action: 'save', ...value })}
         cancel={state.plan ? () => { setEditing(false); setError('') } : undefined}/>}
       <div className="section-block"><h3><LockKeyhole size={16}/>安装与运行保护</h3>
-        <p>仅使用标准安装。CLI 变更后需重新核对来源并保存方案。首次切换请选择手动连接。</p>
+        <p>{macOS ? 'NetDock 管理 OpenConnect 组件。点击一键连接，连通后可选择常驻时保持连接。' : '仅使用标准安装。CLI 变更后需重新核对来源并保存方案。首次切换请选择手动连接。'}</p>
         <p>已有实例不会重复启动或接管。仅对新版后台托管的连接提供断开按钮。</p>
-        <CliRelease/>
+        {!macOS && <CliRelease/>}
       </div>
     </>}
   </div>

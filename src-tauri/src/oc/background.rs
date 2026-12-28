@@ -192,14 +192,16 @@ pub fn run(
             .inspect_err(|_| bus.push(Event::InputFailed))?;
         password = Zeroizing::new(answer.password.clone());
     }
-    // Recheck immediately before launch, including after a password dialog or UAC delay.
-    {
-        let current = vault::load()?.ok_or(super::CHANGED)?;
+    // A prompt can outlive the plan that requested it.
+    if interactive || cfg!(windows) {
+        let current = vault::profile()?.ok_or(super::CHANGED)?;
         super::check_revision(Some(&current), Some(&revision))?;
+        #[cfg(windows)]
         if super::platform::fingerprint()? != current.fingerprint {
             return Err(super::CHANGED);
         }
     }
+    #[cfg(windows)]
     super::require_idle(super::platform::running())?;
     if !parent.alive() || !bus.allowed(launch_id) {
         return Err(FAILED);
@@ -254,7 +256,7 @@ pub fn run(
         Err(std::io::ErrorKind::Interrupted.into())
     };
     drop(password);
-    let mut pending = if interactive && written.is_ok() {
+    let mut pending = if (interactive || cfg!(target_os = "macos")) && written.is_ok() {
         Some(input)
     } else {
         drop(input);
@@ -283,14 +285,12 @@ pub fn run(
                         bus.push(event);
                     }
                 }
-                if established
-                    && transport_loss
-                    && !unsafe_retry
-                    && !requested
-                    && !lost_parent
-                    && !session.stopping()
-                    && !code.success()
-                {
+                let lost = if cfg!(target_os = "macos") {
+                    established || transport_loss
+                } else {
+                    established && transport_loss && !code.success()
+                };
+                if lost && !unsafe_retry && !requested && !lost_parent && !session.stopping() {
                     session.network_loss();
                 }
                 bus.push(if code.success() || requested {
@@ -302,6 +302,12 @@ pub fn run(
             }
         } else {
             return Err(FAILED);
+        }
+        #[cfg(target_os = "macos")]
+        if established && !requested && !session.stopping() && bus.take_reconnect(launch_id) {
+            if child.reconnect() {
+                bus.push(Event::Reconnecting);
+            }
         }
         if !lost_parent && !parent.alive() {
             lost_parent = true;
@@ -390,6 +396,10 @@ pub fn run(
                 transport_loss |= matches!(event, Event::Network | Event::Reconnecting);
                 if event == Event::Tunnel {
                     established = true;
+                    #[cfg(target_os = "macos")]
+                    {
+                        unsafe_retry = false;
+                    }
                     session.configured();
                     transport_loss = false;
                     drop(pending.take());

@@ -201,8 +201,18 @@ pub(crate) fn vpn_active() -> Option<bool> {
     if !routes.contains("Destination") {
         return None;
     }
+    // An active NetDock application TUN must not block the VPN's own retry.
+    let own = crate::singbox::managed_tun_index();
     Some(routes.lines().any(|line| {
-        line.split_whitespace()
-            .any(|v| v.starts_with("utun") || v.starts_with("ppp"))
+        let Some(name) = line.split_whitespace().nth(3) else {
+            return false;
+        };
+        if !name.starts_with("utun") && !name.starts_with("ppp") {
+            return false;
+        }
+        own == 0
+            || std::ffi::CString::new(name).map_or(true, |interface| {
+                (unsafe { libc::if_nametoindex(interface.as_ptr()) }) != own
+            })
     }))
 }
