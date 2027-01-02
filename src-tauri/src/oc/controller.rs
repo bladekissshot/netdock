@@ -171,6 +171,12 @@ pub fn handle(app: &AppHandle, request: Request) -> Result<View> {
     if connecting && notice.is_some() {
         minimize_if_requested(app, saved.as_ref());
     }
+    if let Ok(mut summary) = state.profile_summary.lock() {
+        *summary = saved
+            .as_ref()
+            .map(Record::summary)
+            .unwrap_or(serde_json::json!({"configured":false}));
+    }
     Ok(view(saved, *notice))
 }
 

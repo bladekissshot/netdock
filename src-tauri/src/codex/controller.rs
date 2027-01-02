@@ -26,7 +26,7 @@ struct Progress {
     isp: Option<bool>,
     proxy: Option<bool>,
     revision: Option<String>,
-    route: Option<singbox::CodexRoute>,
+    route: Option<singbox::LinkedRoute>,
 }
 impl Progress {
     fn target_reachable(&self, subscription: bool) -> bool {
@@ -71,9 +71,6 @@ fn home() -> Result<PathBuf, String> {
     }
     Ok(root)
 }
-pub fn company_host() -> Result<String, String> {
-    Ok(profile::inspect(&home()?)?.company_host)
-}
 pub fn in_company_mode() -> bool {
     home()
         .and_then(|p| profile::inspect(&p))
@@ -93,6 +90,13 @@ fn proceed(app: &AppHandle) -> Result<(), String> {
         Ok(())
     }
 }
+fn link(subscription: bool) -> singbox::Link {
+    if subscription {
+        singbox::Link::Isp
+    } else {
+        singbox::Link::Normal
+    }
+}
 fn view(app: &AppHandle, c: &Controller) -> Value {
     let p = c.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let busy = c.busy.load(SeqCst);
@@ -103,9 +107,9 @@ fn view(app: &AppHandle, c: &Controller) -> Value {
         home().and_then(|p| profile::inspect(&p)).ok()
     };
     let mode = info.as_ref().map(|i| i.mode.as_str()).unwrap_or("unknown");
-    let current = singbox::codex_route(app);
+    let current = singbox::linked_route(app);
     let subscribed = mode == "subscription";
-    let network = mode != "unknown" && current.is_some_and(|r| r.matches_mode(subscribed));
+    let network = mode != "unknown" && current.is_some_and(|r| r.matches_mode(link(subscribed)));
     let tools = network
         && current.is_some_and(|r| {
             info.as_ref().and_then(|i| i.tool_port)
@@ -122,12 +126,12 @@ fn view(app: &AppHandle, c: &Controller) -> Value {
         "network":network,"tools":tools,"proxy":if current==p.route{p.proxy}else{None},"company":p.company,"isp":if current==p.route{p.isp}else{None},"cancellable":busy&&p.cancellable})
 }
 
-fn verify_isp(app: &AppHandle, c: &Controller, route: singbox::CodexRoute) -> Result<(), String> {
+fn verify_isp(app: &AppHandle, c: &Controller, route: singbox::LinkedRoute) -> Result<(), String> {
     let result = route.verify().and_then(|_| {
-        if route.protected && !desktop::test_isp_tun(route.ip) {
-            return Err("TUN 实际出口未通过日本静态 IP 验证，已中止操作".into());
+        if route.protected && !desktop::test_isp_tun(route.ip, route.region) {
+            return Err("TUN 实际出口未通过预期静态 IP 验证，已中止操作".into());
         }
-        if singbox::codex_route(app) == Some(route) {
+        if singbox::linked_route(app) == Some(route) {
             Ok(())
         } else {
             Err(LOST.into())
@@ -189,22 +193,25 @@ fn restart_switch(
     dir: &Path,
     current: &profile::Info,
     subscription: bool,
-    work: impl FnOnce(singbox::CodexRoute) -> Result<String, String>,
+    work: impl FnOnce(singbox::LinkedRoute) -> Result<String, String>,
 ) -> Result<String, String> {
     proceed(app)?;
+    app.state::<singbox::Controller>().ensure_link(app)?;
     c.phase("请求 Codex 桌面端正常退出，等待旧会话关闭");
     let closed = desktop::close_for_switch()?;
     c.phase(if subscription {
-        "准备日本固定 ISP 分流，可能需要管理员授权"
+        "准备固定 ISP 分流，可能需要管理员授权"
     } else {
         "准备公司 VPN 和普通代理分流，可能需要管理员授权"
     });
-    let result = proceed(app).and_then(|_| singbox::with_codex_route(app, subscription, work));
+    let result =
+        proceed(app).and_then(|_| singbox::with_linked_route(app, link(subscription), work));
     if result.is_err()
         && closed
         && !app.state::<oc::Controller>().exiting.load(SeqCst)
         && profile::inspect(dir).is_ok_and(|next| next.mode == current.mode)
-        && singbox::codex_route(app).is_some_and(|r| r.matches_mode(current.mode == "subscription"))
+        && singbox::linked_route(app)
+            .is_some_and(|r| r.matches_mode(link(current.mode == "subscription")))
     {
         desktop::open_chat();
     }
@@ -226,42 +233,42 @@ fn switch(app: &AppHandle, c: &Controller, action: &str) -> Result<(), String> {
         if action == "check" {
             if current.mode == "api" {
                 c.phase("核对运行中的普通代理");
-                let route = singbox::codex_route(app).ok_or("请先启动受管 sing-box")?;
+                let route = singbox::linked_route(app).ok_or("请先启动受管 sing-box")?;
                 let proxy = route.normal_reachable();
                 c.edit(|p| {
                     p.route = Some(route);
                     p.proxy = Some(proxy);
                 });
                 proceed(app)?;
-                if singbox::codex_route(app) != Some(route) {
+                if singbox::linked_route(app) != Some(route) {
                     return Err(LOST.into());
                 }
-                c.phase("核对网页版 ChatGPT 的固定 ISP 入口");
+                c.phase("核对固定 ISP 入口");
                 verify_isp(app, c, route)?;
                 c.edit(|p| {
                     p.notice = if !ok {
                         "公司 VPN 或 TLS 尚未通过。"
                     } else if !proxy {
                         "公司 API 可达，普通代理探测未通过，不影响切回公司 API。"
-                    } else if !route.api || current.tool_port != Some(route.normal_port) {
+                    } else if !route.normal || current.tool_port != Some(route.normal_port) {
                         "公司 API 与普通代理可达。请重新核验公司 API 以同步应用和命令行分流。"
                     } else {
-                        "公司 VPN、TLS、普通代理和网页版固定 ISP 入口已通过预检。"
+                        "公司 VPN、TLS、普通代理和固定 ISP 入口已通过预检。"
                     }
                     .into()
                 });
                 return Ok(());
             }
-            c.phase("核对运行中 ISP 的静态 IP 和日本地区");
-            let Some(route) = singbox::codex_route(app) else {
+            c.phase("核对运行中 ISP 的静态 IP 和配置的地区");
+            let Some(route) = singbox::linked_route(app) else {
                 return Err("请先启动受管 sing-box，确认已配置静态 ISP".into());
             };
             verify_isp(app, c, route)?;
             c.edit(|p| {
                 p.notice = if ok {
-                    "公司 API 与日本出口可达。预检未更改配置或登录状态。"
+                    "公司 API 与固定出口可达。预检未更改配置或登录状态。"
                 } else {
-                    "日本出口可达，公司 API 的 VPN 或 TLS 暂未通过。"
+                    "固定出口可达，公司 API 的 VPN 或 TLS 暂未通过。"
                 }
                 .into()
             });
@@ -287,7 +294,7 @@ fn switch(app: &AppHandle, c: &Controller, action: &str) -> Result<(), String> {
                     if !ok {
                         return Err("网络切换后公司 API 的 VPN 或 TLS 检查未通过".into());
                     }
-                    if singbox::codex_route(app) != Some(route) {
+                    if singbox::linked_route(app) != Some(route) {
                         return Err(LOST.into());
                     }
                     proceed(app)
@@ -303,7 +310,7 @@ fn switch(app: &AppHandle, c: &Controller, action: &str) -> Result<(), String> {
         let cli = desktop::find().ok_or("未找到已安装 Codex 桌面包内的官方 CLI")?;
         let revision = restart_switch(app, c, &dir, &current, true, |route| {
             proceed(app)?;
-            c.phase("核对固定出口 IP 与日本地区");
+            c.phase("核对固定出口 IP 与配置的地区");
             // A URLTest group may still be selecting its first live chain.
             if verify_isp(app, c, route).is_err() {
                 proceed(app)?;
@@ -313,7 +320,7 @@ fn switch(app: &AppHandle, c: &Controller, action: &str) -> Result<(), String> {
             c.phase("备份并切换 config.toml");
             let guard = || {
                 proceed(app)?;
-                if singbox::codex_route(app) != Some(route) {
+                if singbox::linked_route(app) != Some(route) {
                     return Err(LOST.into());
                 }
                 Ok(())

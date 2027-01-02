@@ -5,7 +5,9 @@ import { box, chooseExe, changeLanding, type Action, type RuleAction, type BoxVi
 import { TestLine, TestBatch, useLineTests, type LineTests } from './LineTests'
 import { LandingPanel } from './LandingPanel'
 import { SubscriptionPanel } from './SubscriptionPanel'
-import { RouteRules, RuleDialog, RuleSwitch } from './RouteRules'
+import { RouteRules, RuleSwitch } from './RouteRules'
+import { counts, exitNames } from './routing'
+import type { RuleFocus } from './topology'
 import { Mark } from './Mark'
 import { clock } from './model'
 import './singbox.css'
@@ -24,7 +26,7 @@ function restartReason(view: BoxView, plan: Plan) {
   if (!active) return ''
   if (plan.port !== active.port || plan.ispPort !== active.ispPort) return '监听端口变更'
   if (plan.tun !== active.tun) return 'TUN 网卡变更'
-  if (plan.codexApi !== active.codexApi || plan.codexIsp !== active.codexIsp) return 'Codex 接入策略变更'
+  if (JSON.stringify(plan.routing)!==JSON.stringify(active.routing)) return '分流方案变更'
   if (!macOS && plan.tun && plan.systemProxy && !view.wininet) return '需新增系统代理入口'
   if (view.missing?.node.includes(plan.node) || view.missing?.isp.includes(plan.isp)) return '所选线路新增或参数已变更'
   return ''
@@ -74,10 +76,7 @@ function validation(plan: Plan) {
   if (![plan.port, plan.ispPort].every(p => Number.isInteger(p) && p > 0 && p <= 65535))
     return '请在高级设置中填写 1 至 65535 之间的端口。'
   if (plan.port === plan.ispPort) return '常规入口和 ISP 入口不能使用同一个端口。'
-  if (plan.tun && !plan.apps.length) return '启用应用 TUN 时，至少需要添加一条进程规则。'
   if (plan.apps.some(rule => !rule.path.trim())) return '请填写应用白名单中的空白进程，或删除该行。'
-  if (plan.apps.some(rule => /(^|[\\/])steam(webhelper|service)?\.exe$/i.test(rule.path.trim())))
-    return 'Steam 已内置分流。请删除重复的进程规则，保留下载直连。'
   if (plan.domains.some(rule => !rule.suffix.trim())) return '请填写域名分流中的空白域名，或删除该行。'
   return ''
 }
@@ -105,60 +104,52 @@ function Modes({ draft, update, open }: {draft:Plan;update:Update;open:(panel:Pa
   </div>
 }
 
-function Overview({draft, catalog, sites, update, open}:{
-  draft:Plan; catalog:Catalog; sites:string[]; update:Update; open:(panel:Panel)=>void
+function Overview({draft,catalog,open,filter,update}:{
+  draft:Plan; catalog:Catalog; open:(panel:Panel)=>void; filter:(target:string)=>void; update:Update
 }) {
-  const [add,setAdd] = useState(false)
-  const selected = selection(catalog,draft)
-  const pinned = draft.domains.filter(r=>r.enabled && r.target==='isp' && ['full','suffix'].includes(r.kind))
-  const personal = pinned.filter(r=>!sites.some(d=>r.suffix===d || r.suffix.endsWith('.'+d)))
+  const totals=counts(draft)
+  const current=selection(catalog,draft)
   const rows = [
-    ['isp','账号网站',draft.ispBypass ? '机场 Proxy' : '固定 ISP','ChatGPT、Gemini、漫画柜','rules'],
-    ['proxy','普通外网','机场 Proxy',selected.normal,'nodes'],
-    ['direct','中国大陆','直连','大陆域名和 IP','rules'],
-    ['office','公司网络',macOS ? 'VPN' : 'OpenConnect',macOS ? '跟随 VPN 分流路由' : '跟随 OC 路由','settings'],
+    ['normal','proxy',current.normal],
+    ['isp','isp',draft.ispBypass?'熔断中 · 可回退规则走 Proxy':current.isp],
+    ['direct','direct','通过本机系统路由连接'],
+    ['oc','office',macOS?'仅允许办公 VPN 覆盖的网段':'仅允许 OpenConnect 覆盖的网段'],
   ] as const
   return <div className="sb-overview">
-    <div className="sb-row"><h3>浏览器分流</h3>
-      <button className="link" onClick={()=>open('settings')}>{draft.tun ? '白名单模式' : proxyMode(draft)}<ChevronRight size={14}/></button>
+    <div className="sb-row"><h3>分流出口</h3>
+      <button className="link" onClick={()=>filter('')}>全部规则<ChevronRight size={14}/></button>
     </div>
-    {!draft.tun && <div className="sb-message">应用白名单已关闭。{draft.systemProxy ? '系统代理按'+modes[draft.routeMode]+'运行。' : '仅显式代理生效。'}</div>}
     <div className="sb-policy">
-      {rows.map(([key,label,exit,detail,panel])=><button key={key} className={'sb-policy-row sb-via-'+key} onClick={()=>open(panel)}>
-        <span>{label}</span><b>{exit}</b><small title={detail}>{detail}</small><ChevronRight size={15}/>
+      {rows.map(([target,style,detail])=><button key={target} className={'sb-policy-row sb-via-'+style} onClick={()=>filter(target)}>
+        <b>{exitNames[target]}</b><span>{totals[target]} 条启用</span><small title={detail}>{detail}</small><ChevronRight size={15}/>
       </button>)}
     </div>
-    <div className="sb-row sb-section"><h3>固定 ISP 网站</h3>
-      <button className="link" onClick={()=>setAdd(true)}><Plus size={15}/>添加网站</button>
+    <p>按规则配置的出口统计。办公网段随 VPN 路由变化，实际连接可在网络拓扑中查看。</p>
+    <div className="sb-row sb-section"><h3>接管范围</h3>
+      <button className="link" onClick={()=>open('settings')}>{proxyMode(draft)}<ChevronRight size={14}/></button>
     </div>
-    <div className="sb-tags">
-      {['chatgpt.com','gemini.google.com','manhuagui.com'].map(s=><span key={s}>{s}</span>)}
-      {personal.map(d=><button key={d.kind+d.suffix} title="编辑路由规则" onClick={()=>open('rules')}>{d.suffix}</button>)}
+    <div className="sb-row">
+      <button className="secondary" onClick={()=>open('apps')}>应用 TUN · {draft.tun?'开启':'关闭'}</button>
+      <button className="secondary" onClick={()=>filter('rules')}>按目标分流 · {totals.rules}</button>
+      <button className="secondary" onClick={()=>filter('block')}>阻止 · {totals.block}</button>
+      <button className="link" onClick={()=>open('nodes')}>管理节点<ChevronRight size={14}/></button>
     </div>
-    <details className="sb-site-list"><summary>查看全部域名 · {sites.length+pinned.length}</summary>
-      <div className="sb-tags">{sites.map(s=><span key={s}>{s}</span>)}
-        {pinned.map(d=><button key={d.kind+d.suffix} onClick={()=>open('rules')}>{d.suffix} · {d.kind==='full'?'完整':'后缀'}</button>)}
-      </div>
-    </details>
-    <div className="sb-row sb-section"><h3>应用白名单</h3>
-      <button className="link" onClick={()=>open('apps')}>{draft.tun ? draft.apps.length+' 条规则' : '未开启'}<ChevronRight size={14}/></button>
+    <div className="sb-row sb-section"><h3>出口选项</h3></div>
+    <Toggle label="完整域名与域名后缀的 ISP 规则优先匹配" enabled={draft.routing.pinIspSites}
+      change={pinIspSites=>update({routing:{...draft.routing,pinIspSites}})}/>
+    <div className="sb-row"><label htmlFor="sb-region">固定出口核验地区（可选）</label>
+      <input id="sb-region" placeholder="两位地区码" maxLength={2} value={draft.routing.region}
+        onChange={e=>update({routing:{...draft.routing,region:e.target.value.toUpperCase()}})}/>
     </div>
-    {draft.tun && <div className="sb-app-summary">
-      {draft.codexIsp ? <span>Codex 订阅 · Skydive <b>{draft.ispBypass ? '机场 Proxy' : '固定 ISP'}</b></span> : draft.codexApi ? <span>Codex 公司 API <b>OC / Proxy</b></span> : null}
-      <SteamPolicy/>
-      <span>未选中应用 <b>直连</b></span>
-    </div>}
-    {add && <RuleDialog ispSite close={()=>setAdd(false)} accept={batch=>{
-      const keys = new Set(draft.domains.filter(d=>d.enabled).map(d=>d.kind+' '+d.suffix))
-      for (const d of batch) {
-        const key=d.kind+' '+d.suffix
-        if (sites.some(s=>s===d.suffix || d.suffix.endsWith('.'+s))) throw new Error(d.suffix+' 已使用固定 ISP')
-        if (keys.has(key)) throw new Error(d.suffix+' 已有规则，请在路由规则中编辑')
-        keys.add(key)
-      }
-      update({domains:[...batch,...draft.domains]})
-      setAdd(false)
-    }}/>}
+    {draft.routing.rules.some(r=>r.target==='linked')&&<>
+    {!macOS&&<Toggle label="允许应用中心切换联动出口" enabled={draft.routing.allowSwitch}
+      change={allowSwitch=>update({routing:{...draft.routing,allowSwitch}})}/>}
+    <div className="sb-row">
+      <span>联动出口</span><select aria-label="联动出口" value={draft.routing.linked}
+        onChange={e=>update({routing:{...draft.routing,linked:e.target.value as 'normal'|'isp'}})}>
+        <option value="normal">Proxy</option><option value="isp">ISP</option>
+      </select>
+    </div></>}
   </div>
 }
 
@@ -234,10 +225,6 @@ function Routes({ catalog, draft, update, running, missing, create, refresh, tes
   </>
 }
 
-function SteamPolicy() {
-  return <span>Steam <b>商店、社区、好友走 Proxy · 下载直连</b></span>
-}
-
 function AppRules({ draft, update, pick }: {draft: Plan; update: Update; pick: () => void}) {
   const items = draft.apps
   const [editing, setEditing] = useState<number>()
@@ -274,16 +261,14 @@ function AppRules({ draft, update, pick }: {draft: Plan; update: Update; pick: (
           <button type="submit" className="primary">确认</button></div>
       </form>
     </dialog>}
-    {items.map(({ path, target, enabled }, i) => (draft.codexIsp || draft.codexApi) && /^(codex|chatgpt)\.exe$/i.test(path)
-      ? <div key={i} className="sb-managed-app"><b>{path}</b><span>跟随 Codex</span><b>{targets[target]}</b></div>
-      : <div className="sb-edit-line" key={i}>
+    {items.map(({ path, target, enabled }, i) => <div className="sb-edit-line" key={i}>
       <RuleSwitch enabled={enabled} label={'启用进程 '+path} toggle={()=>update({apps:items.map((a,j)=>i===j?{...a,enabled:!enabled}:a)})}/>
       <button className="sb-path" title={'编辑进程 '+path} onClick={()=>setEditing(i)}><span>{path}</span></button>
       <select aria-label={'第 '+(i+1)+' 条规则的出口'} value={target}
         onChange={e => update({apps:items.map((a,j)=>i===j?{...a,target:e.target.value as Target}:a)})}>
         {Object.entries(targets).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
       </select>
-      <button className="icon" title="上移" disabled={i===0 || ((draft.codexIsp || draft.codexApi) && i===2)} onClick={() => {
+      <button className="icon" title="上移" disabled={i===0} onClick={() => {
         const next = items.slice()
         next.splice(i-1,0,...next.splice(i,1))
         update({apps:next})
@@ -401,14 +386,19 @@ function ConfirmDialog({ action, view, draft, cancel, submit }: {
   </dialog>
 }
 
-export function SingBox({ record }: { record: (message: string) => void }) {
+export function SingBox({ record, ruleFocus }: { record: (message: string) => void; ruleFocus?: RuleFocus }) {
   const [create, setCreate] = useState(false)
   const [revision, setRevision] = useState(0)
   const tests = useLineTests(revision)
   const [view, setView] = useState<BoxView>()
   const [draft, setDraft] = useState<Plan>()
   const [busy, setBusy] = useState<Action | 'pick' | null>('view')
-  const [panel, setPanel] = useState<Panel>('overview')
+  const [panel, changePanel] = useState<Panel>(ruleFocus ? 'rules' : 'overview')
+  const [focus,setFocus]=useState(ruleFocus)
+  const [exit,setExit]=useState('')
+  function setPanel(next:Panel, target=''){
+    setFocus(undefined);setExit(target);changePanel(next)
+  }
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [stale, setStale] = useState(false)
@@ -601,9 +591,10 @@ export function SingBox({ record }: { record: (message: string) => void }) {
   const pending = active && (reason || JSON.stringify(draft) !== JSON.stringify(active))
   const portsBusy = view?.portsBusy && draft?.port === view.plan.port && draft?.ispPort === view.plan.ispPort
   const busyLabel = busy === 'pick' ? '选择程序' : busy && actions[busy]
-  const ruleStatus = isRuleAction(busy) ? '正在校验并更新规则…' : notice || (active
-    ? '修改自动保存，新连接立即生效。已建立的连接沿用原出口。'
-    : '修改自动保存，启动代理后生效。')
+  const policyDirty=JSON.stringify(draft?.routing)!==JSON.stringify(view?.plan.routing)
+  const ruleStatus = policyDirty ? '组合规则待保存，运行中需应用并重启。' : isRuleAction(busy) ? '正在校验并更新规则…' : notice || (active
+    ? '单项规则自动保存，组合规则需保存并应用。'
+    : '单项规则自动保存，组合规则请点击保存。')
   const status = stale ? '状态未知' : view?.starting ? '正在自动连接' : view?.running ? '运行中' : view ? '未启动' : '正在读取状态'
   return <div className="sb">
     <div className="sb-row sb-head">
@@ -625,7 +616,7 @@ export function SingBox({ record }: { record: (message: string) => void }) {
     </div>
     {busyLabel && !(isRuleAction(busy) && panel === 'rules') && <div className="sb-message" role="status">正在{busyLabel}…</div>}
     {active?.tun && view?.ipv6 && <Ipv6Status health={view.ipv6}/>}
-    {panel !== 'rules' && (error || notice) && <div className="sb-message" ref={feedback} role={error || view?.startupError ? 'alert' : 'status'}>{error || notice}</div>}
+    {(panel !== 'rules' || !catalog) && (error || notice) && <div className="sb-message" ref={feedback} role={error || view?.startupError ? 'alert' : 'status'}>{error || notice}</div>}
     {view?.readOnly && <p>开发模式仅显示状态。请在打包后的 NetDock 桌面应用中导入和启动。</p>}
     {view && draft && <fieldset disabled={disabled} aria-busy={!!busy}>
       {!catalog ? <Source found={view.sourceFound} request={action => request(action)}/> : <>
@@ -637,8 +628,8 @@ export function SingBox({ record }: { record: (message: string) => void }) {
           {bypass ? <CircleAlert size={18}/> : <Network size={18}/>}
           <div className="grow">
             <strong>{bypass ? (view.running ? 'ISP 已熔断 · 改走 Proxy' : 'ISP 已熔断 · 启动后走 Proxy') : 'ISP 熔断'}</strong>
-            <small>{bypass ? '原规则和线路已保留。可单独测试 ISP 地址，恢复后取消熔断。' :
-              '将原走 ISP 的网站、应用和固定入口切到当前 Proxy。相关连接可能需要重连。'}</small>
+            <small>禁止回退的规则始终走 ISP。{bypass ? '可单独测试 ISP 地址，恢复后取消熔断。' :
+              '其他 ISP 流量和固定入口切到当前 Proxy。'}</small>
           </div>
           {panel === 'subs' ? <button className="secondary" disabled={stale}
             onClick={() => request('ispBypass', {...view.plan, ispBypass: !bypass})}>
@@ -652,15 +643,16 @@ export function SingBox({ record }: { record: (message: string) => void }) {
           onRefresh={group=>manageGroup(group?'updateOne':'refresh',group)}/>
           <LandingPanel revision={revision} running={!!active} bypass={!!bypass} tests={tests} save={manageLanding}
             hop={draft.isp} hopName={selection(catalog,draft).isp}/></>}
-        {panel === 'overview' && <Overview draft={draft} catalog={catalog} sites={view.ispSites} update={updateRules} open={setPanel}/>}
+        {panel === 'overview' && <Overview draft={draft} catalog={catalog} filter={target=>setPanel('rules',target)} update={update} open={setPanel}/>}
         {panel === 'rules' && <>
-          {draft.routeMode !== 'rule' && <div className="sb-message">当前为{modes[draft.routeMode]}，常规入口不使用自定义规则。
+          {draft.routeMode !== 'rule' && <div className="sb-message">当前为{modes[draft.routeMode]}，常规入口跳过普通域名规则，组合规则仍按匹配时机生效。
             <button className="link" onClick={() => update({routeMode:'rule'})}>切回规则分流</button></div>}
-          <RouteRules ispSites={view.ispSites} plan={draft} catalog={catalog} update={updateRules} status={ruleStatus} error={error} openApps={() => setPanel('apps')}/>
+          <RouteRules initialFocus={focus} initialExit={exit} updateRouting={routing=>update({routing})} plan={draft} catalog={catalog} update={updateRules} status={ruleStatus} error={error} openApps={() => setPanel('apps')}/>
         </>}
         {panel === 'apps' && <>
           <Toggle label="启用 TUN 白名单" enabled={draft.tun} change={tun => update({ tun })}/>
-          {draft.tun && <div className="sb-app-summary"><span>浏览器 <b>按网站分流</b></span><SteamPolicy/><span>未选中应用 <b>直连</b></span></div>}
+          <p>组合规则可以单独指定应用、网站和出站。未匹配的进程按下方列表分流，白名单外默认直连。</p>
+          <button className="link" onClick={()=>setPanel('rules')}>管理组合规则<ChevronRight size={14}/></button>
           <AppRules draft={draft} update={updateRules} pick={pick}/>
         </>}
         {panel === 'settings' && <>

@@ -1,6 +1,7 @@
 import { macOS } from './platform'
 import { useState } from 'react'
 import { SingBox } from './SingBoxPanel'
+import type { RuleFocus } from './topology'
 import { CodexPanel } from './CodexPanel'
 import { Check, ChevronRight, FileLock2, Link2, ShieldCheck } from 'lucide-react'
 import { MigrationPanel } from './MigrationPanel'
@@ -40,7 +41,7 @@ function PublishedVersion({ repo }: { repo: string }) {
   </div>
 }
 
-export function ApplicationCenter({ record, session, logs, phase, reachability, openSingBox }: { phase: Phase; reachability: Reachability; record: (message: string) => void; session: string | null; logs: () => void; openSingBox?: boolean }) {
+export function ApplicationCenter({ record, session, logs, phase, reachability, openSingBox, ruleFocus }: { phase: Phase; reachability: Reachability; record: (message: string) => void; session: string | null; logs: () => void; openSingBox?: boolean; ruleFocus?: RuleFocus }) {
   const [selected, select] = useState<AppId | 'migration'>(openSingBox ? 'singbox' : 'vpn')
   const repo = selected === 'migration' ? undefined : repositories[selected]
   const services: readonly AppId[] = macOS ? managed.filter(id => id !== 'codex') : managed
@@ -67,7 +68,7 @@ export function ApplicationCenter({ record, session, logs, phase, reachability, 
     <section className="panel product" key={selected}>
       {selected !== 'migration' && selected !== 'singbox' && <div className="panel-head"><Mark id={selected}/><h2 className="grow">{products[selected].name}</h2>
         <span className="mode">{services.includes(selected) ? '托管' : '关联 · 仅 API'}</span></div>}
-      {selected === 'migration' ? <MigrationPanel/> : selected === 'vpn' ? <OpenConnect record={record} session={session} logs={logs} phase={phase} reachability={reachability}/> : selected === 'singbox' ? <SingBox record={record}/> :
+      {selected === 'migration' ? <MigrationPanel/> : selected === 'vpn' ? <OpenConnect record={record} session={session} logs={logs} phase={phase} reachability={reachability}/> : selected === 'singbox' ? <SingBox record={record} ruleFocus={ruleFocus}/> :
         codexManaged ? <CodexPanel record={record} openProxy={() => select('singbox')}/> :
         <div className="section-block"><h3>由原应用管理</h3><p>仅通过公开 API 关联。当前没有客户端控制接口，请在原应用中操作。</p></div>}
       {repo && <PublishedVersion repo={repo}/>}

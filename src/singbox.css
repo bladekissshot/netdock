@@ -60,14 +60,6 @@
 .sb-via-office { --via:#396285 }
 .sb-section { margin:17px 0 8px }
 .sb-tags,.sb-app-summary { display:flex; flex-wrap:wrap; align-items:center; gap:6px }
-.sb-tags > * { background:#f2effb; color:#644691; padding:4px 9px; font-size:12px; border-radius:6px }
-.sb-tags button { border:1px solid #d8ccf5 }
-.sb-site-list summary,.sb-fold summary { cursor:pointer; user-select:none }
-.sb-site-list summary { font-size:12px; color:var(--muted); margin:7px 0 }
-.sb-app-summary { gap:6px 24px; color:#566b86; font-size:13px; margin:7px 0 }
-.sb-app-summary b { margin-left:6px; color:#254362; font-weight:600 }
-.sb-managed-app { display:flex; gap:12px; align-items:center; background:#f5f8fd; padding:8px 12px; margin-bottom:8px; border-radius:8px }
-.sb-managed-app span { margin-left:auto; color:var(--muted); font-size:12px }
 .sb-fold { border-bottom:1px solid var(--line); padding:12px 3px }
 .sb-fold[open] summary { margin-bottom:12px }
 @container (max-width: 540px) {
@@ -174,6 +166,7 @@ button.sb-node[aria-pressed=true] { background:#eaf2ff; color:#255dd2; box-shado
 .sb-bar .sb-row .sb-risk {margin-bottom:0}
 .sb textarea { resize:vertical; width:100%; line-height:1.7 }
 .sb .sb-rule-form { width:520px; max-width:94vw }
+.sb .sb-rule-form.pr-dialog { width:620px }
 .sb-rule-form label { display:grid; gap:6px; margin-top:15px }
 .sb-rule-form .sb-row { margin-top:16px }
 .sb-rule-pair { display:grid; grid-template-columns:1fr 1fr; gap:14px }

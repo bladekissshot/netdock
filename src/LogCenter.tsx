@@ -16,6 +16,7 @@ const levels = { info: '信息', warn: '警告', error: '错误' }
 
 export function useDiagnostics() {
   const [local, setLocal] = useState<LogEntry[]>(() => [{ time: Date.now(), source: '系统', level: 'info', message: '已启动本机网络监控' }])
+  useEffect(() => { void invoke('sync_events',{entries:local}).catch(()=>{}) }, [local])
   const [report, setReport] = useState<Report>({ reachability: 'unknown', phase: 'checking', policy: 'manual', session: null, entries: [] })
   const [unavailable, setUnavailable] = useState(false)
   const generation = useRef(0)

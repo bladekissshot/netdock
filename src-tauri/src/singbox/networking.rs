@@ -113,10 +113,10 @@ pub fn probe(port: u16) -> String {
 
 // Do not return public IP addresses to the WebView or retain the trace response.
 pub fn egress(port: u16) -> Option<std::net::IpAddr> {
-    trace(port).map(|v| v.0)
+    trace(port, None).map(|v| v.0)
 }
 
-pub fn trace(port: u16) -> Option<(std::net::IpAddr, bool)> {
+pub fn trace(port: u16, region: Option<[u8; 2]>) -> Option<(std::net::IpAddr, bool)> {
     let output = curl()?
         .args([
             "-q",
@@ -141,5 +141,14 @@ pub fn trace(port: u16) -> Option<(std::net::IpAddr, bool)> {
     let ip = body
         .lines()
         .find_map(|line| line.strip_prefix("ip=")?.trim().parse().ok())?;
-    Some((ip, body.lines().any(|line| line.trim() == "loc=JP")))
+    Some((
+        ip,
+        region.is_none_or(|code| {
+            body.lines().any(|line| {
+                line.trim()
+                    .strip_prefix("loc=")
+                    .is_some_and(|s| s.as_bytes() == code)
+            })
+        }),
+    ))
 }

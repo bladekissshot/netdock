@@ -36,6 +36,8 @@
 .rr .rr-note { margin:0 0 10px; padding:7px 10px; font-size:12px; color:#665234; background:#fcf7ed; border-radius:6px }
 .rr-scroll { max-height:clamp(265px,100vh - 542px,850px); overflow:auto; border:1px solid var(--rr-line); border-radius:9px; scrollbar-width:thin; scroll-padding-top:36px }
 .rr-modal .rr-scroll { max-height:none; flex:1; min-height:140px }
+.rr-focus { display:flex; align-items:center; justify-content:space-between; gap:14px; padding:11px 14px; background:#eef5ff; border-left:3px solid var(--blue); border-radius:6px; margin-bottom:12px; overflow-wrap:anywhere }
+.rr-focus button { flex:none }
 .rr table { width:100%; table-layout:fixed; text-align:left; border-collapse:separate; border-spacing:0 }
 .rr th,.rr td { padding:3px 8px; border-bottom:1px solid var(--rr-line); font-weight:400; font-size:12px; color:#536a83; vertical-align:middle }
 .rr th { position:sticky; top:0; background:#f4f7fb; z-index:1; padding-block:8px; font-weight:550 }
@@ -100,3 +102,20 @@
   .rr td:nth-child(2) {font-size:14px}
   .rr .rr-path {direction:ltr}
 }
+.rr-oc { --color:#945816; --tint:#fff4df }
+.rr-rules { --color:#375d88; --tint:#ecf2f9 }
+.rr .rr-dest:is(button) { cursor:pointer; text-align:left }
+.rr .rr-dest:is(button):hover { border-color:var(--color) }
+.rr-title { flex-wrap:wrap }
+.sb .pr-dialog { max-height:90vh; overflow:auto }
+.pr-dialog .sb-row:first-of-type { justify-content:space-between }
+.pr-dialog .sb-row small { flex:1 }
+.pr-dialog .sb-rule-pair { grid-template-columns:repeat(2,minmax(0,1fr)) }
+.pr-dialog textarea { resize:vertical; min-height:58px; width:100%; font-size:12px }
+.pr-dialog details { margin-top:12px; padding:9px 12px; border:1px solid var(--line); border-radius:8px }
+.pr-dialog summary { color:#496382; cursor:pointer }
+.pr-options { display:flex; gap:8px 18px; flex-wrap:wrap; margin-top:14px }
+.pr-options label.pr-check { margin:0; display:flex; align-items:center; gap:6px; cursor:pointer }
+.pr-check input { margin:0; accent-color:var(--blue) }
+.pr-dialog [role=alert] { color:#b33d41 }
+.rr .rr-summary { direction:ltr }

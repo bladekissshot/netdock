@@ -39,7 +39,11 @@ fn install(cfg: &mut Value, port: u16, upstream: u16) -> Result<(), String> {
     let rules = dns["rules"].as_array_mut().ok_or(FAILED)?;
     let at = rules
         .iter()
-        .position(|r| r["inbound"] == json!(["app-tun"]) && r["server"].is_string())
+        .position(|r| {
+            r["inbound"] == json!(["app-tun"])
+                && r["server"].is_string()
+                && r.get("rule_set").is_none()
+        })
         .ok_or(FAILED)?;
     let direct = rules[at]["server"].clone();
     // A distinct inbound prevents recursion. Keep OC, account sites and

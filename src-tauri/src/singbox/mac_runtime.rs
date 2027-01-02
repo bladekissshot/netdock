@@ -212,6 +212,18 @@ pub(crate) fn launch(
 fn serve(mut stream: UnixStream, api: control::Controller) {
     let mut size = [0];
     while stream.read_exact(&mut size).is_ok() {
+        // A selector tuple is never empty. Reserve zero for the read-only snapshot.
+        if size == [0] {
+            let body = api.connections().unwrap_or_default();
+            if stream
+                .write_all(&(body.len() as u32).to_be_bytes())
+                .and_then(|_| stream.write_all(body.as_bytes()))
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
         let mut request = vec![0; usize::from(size[0])];
         if stream.read_exact(&mut request).is_err() {
             break;
@@ -283,6 +295,32 @@ pub(crate) fn ready(child: &mut Child, ports: [u16; 2]) -> bool {
 
 pub struct Running(Host);
 impl Running {
+    pub(super) fn connections(&mut self) -> Result<String, String> {
+        const ERROR: &str = "无法读取托管连接";
+        let stream = self.0.selector.as_mut().ok_or(ERROR)?;
+        let mut size = [0; 4];
+        if stream
+            .write_all(&[0])
+            .and_then(|_| stream.read_exact(&mut size))
+            .is_err()
+        {
+            self.0.selector = None;
+            return Err(ERROR.into());
+        }
+        let len = u32::from_be_bytes(size) as usize;
+        if len == 0 {
+            return Err(ERROR.into());
+        }
+        let mut body = Vec::new();
+        if len > control::MAX_REPLY
+            || stream.take(len as u64).read_to_end(&mut body).ok() != Some(len)
+        {
+            self.0.selector = None;
+            return Err(ERROR.into());
+        }
+        String::from_utf8(body).map_err(|_| ERROR.into())
+    }
+
     pub(super) fn select(&mut self, group: &str, next: &str) -> Result<(), String> {
         const ERROR: &str = "无法确认运行中内核的节点选择，请检查托管状态";
         let request = serde_json::to_vec(&(group, next)).map_err(|_| ERROR)?;
@@ -401,6 +439,8 @@ mod tests {
         drop((a, b));
         let mut run = start(&storage::bundled_core(), &config, false, [normal, fixed])?;
         run.select("proxy", "y")?;
+        let snapshot: Value = serde_json::from_str(&run.connections()?).unwrap();
+        assert!(snapshot.get("connections").is_some());
         run.select("isp", "y")?;
         assert!(run.select("proxy", "missing").is_err());
         run.select("proxy", "x")?;

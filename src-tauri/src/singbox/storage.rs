@@ -121,6 +121,7 @@ pub fn load(root: &Path) -> Result<(Snapshot, Plan), String> {
     source.oc_domains = office_domains(root)?;
     import::refresh_catalog(&mut source)?;
     let mut plan: Plan = read(&root.join(PLAN))?;
+    upgrade_routing(root, &mut plan)?;
     import::materialize(&source, &mut plan)?;
     super::system::normalize(&mut plan)?;
     Ok((source, plan))
@@ -148,15 +149,6 @@ pub fn initial(source: &Snapshot) -> Result<Plan, String> {
                 target: "isp".into(),
             })
             .collect();
-        for name in ["codex.exe", "telegram.exe"] {
-            if !plan.apps.iter().any(|a| a.path.eq_ignore_ascii_case(name)) {
-                plan.apps.push(AppRule {
-                    enabled: true,
-                    path: name.into(),
-                    target: "normal".into(),
-                });
-            }
-        }
     }
     import::materialize(source, &mut plan)?;
     Ok(plan)
@@ -268,12 +260,62 @@ pub fn migrate(origin: &Path, root: &Path) -> Result<(Snapshot, Plan), String> {
     plan.tun = false;
     plan.system_proxy = false;
     plan.clear_proxy = false;
-    plan.codex_isp = false;
-    plan.codex_api = false;
+    plan.clear_platform_rules();
     source.oc_domains = office_domains(root)?;
     plan.accept_insecure = false;
     plan.apps
         .retain(|app| !app.path.contains('\\') && !app.path.to_ascii_lowercase().ends_with(".exe"));
     import::refresh_catalog(&mut source)?;
     Ok((source, plan))
+}
+
+fn upgrade_routing(root: &Path, plan: &mut Plan) -> Result<(), String> {
+    if plan.routing.is_none() {
+        let seed = root.join("routing.local.json");
+        if seed.try_exists().map_err(|_| WRITE)? {
+            // A local migration is consumed only by plans predating the new field.
+            // Saving even an empty list prevents a deleted rule from returning.
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Seed {
+                routing: super::Routing,
+                #[serde(default)]
+                replace_apps: Vec<super::AppRule>,
+            }
+            let seed: Seed = read(&seed)?;
+            plan.apps.retain(|app| !seed.replace_apps.contains(app));
+            plan.routing = Some(seed.routing);
+        } else {
+            plan.routing = Some(Default::default())
+        }
+    }
+    plan.legacy_api = false;
+    plan.legacy_isp = false;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_upgrade_only_applies_to_legacy_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = serde_json::json!(Plan::default());
+        raw.as_object_mut().unwrap().remove("routing");
+        raw["codexIsp"] = serde_json::json!(true);
+        let legacy = || serde_json::from_value::<Plan>(raw.clone()).unwrap();
+        let mut clean = legacy();
+        upgrade_routing(dir.path(), &mut clean).unwrap();
+        assert!(clean.policies().is_empty() && !clean.switch_enabled());
+        save(&dir.path().join("routing.local.json"),&serde_json::json!({
+           "routing":{"rules":[{"name":"example","suffix":["team.invalid"],"enabled":true,"target":"oc"}]}
+        })).unwrap();
+        let mut migrated = legacy();
+        upgrade_routing(dir.path(), &mut migrated).unwrap();
+        assert_eq!(migrated.policies().len(), 1);
+        migrated.routing.as_mut().unwrap().rules.clear();
+        let mut saved: Plan = serde_json::from_value(serde_json::json!(migrated)).unwrap();
+        upgrade_routing(dir.path(), &mut saved).unwrap();
+        assert!(saved.policies().is_empty());
+    }
 }

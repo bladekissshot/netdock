@@ -11,9 +11,7 @@ mod server;
 #[cfg(windows)]
 mod controller;
 #[cfg(windows)]
-pub use controller::{
-    busy, cancelled, company_host, handle, in_company_mode, shutdown, Controller,
-};
+pub use controller::{busy, cancelled, handle, in_company_mode, shutdown, Controller};
 
 #[cfg(not(windows))]
 #[derive(Default)]

@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashSet};
 
 pub(crate) const ISP_CHAIN: &str = "nd-isp-chain";
 
-// Every ISP consumer, including DNS and the dedicated listener, uses this
-// outer selector. Switching it leaves both inner node selections intact.
+// Switch ordinary ISP traffic and the dedicated listener together.
+// Strict routes pin ISP_CHAIN directly, including for DNS.
 pub(crate) fn isp_selector(bypass: bool) -> Value {
     json!({"type":"selector","tag":"isp","outbounds":[ISP_CHAIN,"proxy"],
         "default":if bypass { "proxy" } else { ISP_CHAIN },
@@ -33,6 +33,27 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
+    // Resolve only the tags the core can report. Snapshot catalog labels are
+    // sanitized, unlike the raw subscription and endpoint records.
+    pub(crate) fn labels(&self, source: &Snapshot) -> BTreeMap<String, Vec<String>> {
+        let mut labels = BTreeMap::new();
+        let landing = source.catalog["landings"][0]["name"]
+            .as_str()
+            .unwrap_or("ISP 落地");
+        for node in source.catalog["nodes"].as_array().into_iter().flatten() {
+            let (Some(id), Some(name)) = (node["id"].as_str(), node["name"].as_str()) else {
+                continue;
+            };
+            if let Some(tag) = self.proxy.get(id) {
+                labels.insert(tag.clone(), vec![name.into()]);
+            }
+            if let Some(tag) = self.isp.get(id) {
+                labels.insert(tag.clone(), vec![name.into(), landing.into()]);
+            }
+        }
+        labels
+    }
+
     pub(crate) fn new(source: &Snapshot) -> Result<Self> {
         let records: BTreeMap<_, _> = source
             .nodes

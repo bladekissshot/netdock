@@ -482,6 +482,13 @@ pub struct Running {
 }
 
 impl Running {
+    pub(super) fn connections(&mut self) -> Result<String, String> {
+        if !self.alive() {
+            return Err(CORE_EXIT.into());
+        }
+        self.control.as_ref().ok_or("托管连接不可用")?.connections()
+    }
+
     pub(super) fn select(&mut self, group: &str, next: &str) -> Result<(), String> {
         if !self.alive() {
             return Err(CORE_EXIT.into());
@@ -686,6 +693,13 @@ mod tests {
         let (mut client, mut upstream) = probe(ports[0], &x);
         upstream.set_nonblocking(false).unwrap();
         upstream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        let snapshot: Value = serde_json::from_str(&run.connections()?).unwrap();
+        assert!(snapshot["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["metadata"]["host"] == "example.invalid"
+                && c["chains"] == json!(["x", "proxy"])));
         run.select("proxy", "y")?;
         probe(ports[0], &y);
         probe(ports[1], &x);
@@ -714,6 +728,14 @@ mod tests {
             client.read_exact(&mut byte).unwrap();
             buf.push(byte[0]);
         }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut meter = super::super::usage::Meter::default();
+        meter.collect(&root, run.connections());
+        meter.collect(&root, run.connections());
+        let report = super::super::usage::read(&root, 1, "proxy", "sites", None).unwrap();
+        assert_eq!(report["rows"][0]["host"], "example.invalid");
+        assert_eq!(report["down"], 11);
         run.stop()
     }
 

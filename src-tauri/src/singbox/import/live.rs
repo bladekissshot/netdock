@@ -1,7 +1,7 @@
 //! Stable route actions, with mutable predicates in local sing-box rule sets.
 //! Keep the inline representation for validation and rollback. Only the
 //! running core receives the session's file-backed representation.
-use super::{action, pattern, routes::field, BaseRule, Plan, Result, BROWSERS, LAYOUT};
+use super::{action, pattern, routes::field, BaseRule, Plan, Result, LAYOUT};
 use serde_json::{json, Value};
 
 const TARGETS: [&str; 4] = ["block", "isp", "normal", "direct"];
@@ -36,7 +36,10 @@ impl Sets {
         }
         let mut sites = Vec::new();
         for d in plan.domains.iter().filter(|d| {
-            d.enabled && d.target == "isp" && matches!(d.kind.as_str(), "suffix" | "full")
+            plan.routing.as_ref().is_some_and(|r| r.pin_isp_sites)
+                && d.enabled
+                && d.target == "isp"
+                && matches!(d.kind.as_str(), "suffix" | "full")
         }) {
             sites.push(json!({(field(&d.kind).ok_or(LAYOUT)?):[d.suffix]}));
         }
@@ -128,7 +131,7 @@ impl Sets {
             if plan.tun {
                 let mut browser = rule.clone();
                 browser["inbound"] = json!(["app-tun", "wininet"]);
-                browser["process_path_regex"] = json!([BROWSERS]);
+                browser["process_path_regex"] = json!(plan.participants()?);
                 routes.push(browser);
             }
             rule["inbound"] =

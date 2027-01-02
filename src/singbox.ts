@@ -1,3 +1,4 @@
+import type { Routing } from "./routing"
 import { invoke } from '@tauri-apps/api/core'
 
 export type Target = 'normal' | 'isp' | 'direct' | 'block'
@@ -23,8 +24,7 @@ export type Plan = {
   ipv6Mode: 'auto' | 'native' | 'ipv4'
   systemProxy: boolean; apps: AppRule[]; domains: DomainRule[]; acceptInsecure: boolean
   clearProxy: boolean; routeMode: 'rule' | 'global' | 'direct'; bypass: string
-  codexIsp: boolean
-  codexApi: boolean
+  routing: Routing
   baseRules: BaseRule[]
 }
 export type Catalog = {
@@ -48,7 +48,6 @@ export type BoxView = BoxSummary & {
     status: 'checking' | 'healthy' | 'suspect' | 'degraded' | 'recovering' | 'unknown' | 'forced'
     noIpv6Route: boolean; fallback: boolean; streak: number; v4: number; v6: number; at: number
   } | null
-  ispSites: string[]
   catalog: Catalog | null; plan: Plan; autoConnect: boolean; active: Plan | null
   version: string; notice: string; sourceFound: boolean; readOnly: boolean; portsBusy: boolean; cancelled?: boolean
   needsRestart: boolean; wininet: boolean; missing: {node:string[]; isp:string[]} | null

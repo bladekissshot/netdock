@@ -27,6 +27,16 @@ pub(super) fn candidates(plan: &Plan, suffixes: &[String], company: &str) -> Val
             exact.insert(name);
         }
     }
+    // Explicit locally resolved destinations also need the VPN prefix check
+    // before falling through to their configured public exit.
+    for rule in plan
+        .policies()
+        .iter()
+        .filter(|r| r.enabled && (r.target == super::Exit::Oc || r.dns == super::Resolver::Local))
+    {
+        exact.extend(rule.domain.iter().cloned());
+        suffixes.extend(rule.suffix.iter().cloned());
+    }
     // Bare intranet hostnames also need the Windows DNS search list.
     json!({"domain":exact,"domain_suffix":suffixes,"domain_regex":["^[A-Za-z][A-Za-z0-9_-]*$"]})
 }

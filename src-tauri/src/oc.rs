@@ -101,6 +101,25 @@ struct Record {
 }
 
 impl Record {
+    // Cache the safe summary when the desktop already reads its own profile.
+    // Diagnostics must not independently access the vault or trigger a prompt.
+    fn summary(&self) -> serde_json::Value {
+        let mut options = serde_json::json!(self.plan.options);
+        if let Some(o) = options.as_object_mut() {
+            o.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "protocol"
+                        | "reconnectSeconds"
+                        | "disableUdp"
+                        | "logLevel"
+                        | "minimize"
+                        | "remember"
+                )
+            });
+        }
+        serde_json::json!({"configured":true,"policy":self.policy(),"options":options})
+    }
     fn policy(&self) -> Policy {
         if !self.automatic {
             Policy::Manual
@@ -172,6 +191,7 @@ pub enum Request {
 
 #[derive(Default)]
 pub struct Controller {
+    pub(crate) profile_summary: Mutex<serde_json::Value>,
     pub notice: Mutex<Option<&'static str>>,
     pub exiting: std::sync::atomic::AtomicBool,
     pub finished: std::sync::atomic::AtomicBool,

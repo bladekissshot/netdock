@@ -1,6 +1,8 @@
 import { macOS, credentialStore, tray } from './platform'
 import { useEffect, useRef, useState } from 'react'
-import { Activity, Boxes, Check, ChevronRight, History, LayoutGrid, LockKeyhole, Monitor, Settings2, Wifi } from 'lucide-react'
+import { Activity, Boxes, Check, ChevronRight, History, LayoutGrid, LockKeyhole, Monitor, Network, Settings2, Wifi } from 'lucide-react'
+import { Topology } from './NetworkTopology'
+import type { RuleFocus } from './topology'
 import { clock } from './model'
 import { phases, policies } from './readiness'
 import { LogCenter, useDiagnostics } from './LogCenter'
@@ -9,10 +11,11 @@ import { boxSummary, type BoxSummary } from './singbox'
 import { desktop, rate, useNetwork } from './network'
 import icon from './app-icon.svg'
 import Traffic from './Traffic'
+import { UsagePanel } from './UsagePanel'
 
 const pages = {
   overview: { name: '网络总览', icon: LayoutGrid },
-  network: { name: '网络监控', icon: Activity },
+  network: { name: '网络拓扑', icon: Network },
   apps: { name: '应用中心', icon: Boxes },
   events: { name: '诊断日志', icon: History },
   settings: { name: '设置', icon: Settings2 },
@@ -54,7 +57,7 @@ function ProxyStatus({ open }: { open: () => void }) {
 export default function App() {
   if (!desktop) return <main className="browser-notice"><section className="panel">
     <Brand/><h1>请打开桌面应用</h1>
-    <p>网络监控和 OpenConnect 需要本机系统服务。请打开 {macOS ? 'NetDock.app' : 'netdock.exe'}。</p>
+    <p>网络拓扑和 OpenConnect 需要本机系统服务。请打开 {macOS ? 'NetDock.app' : 'netdock.exe'}。</p>
   </section></main>
   return <Dashboard/>
 }
@@ -62,6 +65,7 @@ export default function App() {
 function Dashboard() {
   const [page, setPage] = useState<Page>('overview')
   const [openSingBox, setOpenSingBox] = useState(false)
+  const [ruleFocus, setRuleFocus] = useState<RuleFocus>()
   const diagnostics = useDiagnostics()
   const { entries: events, record, session, phase, policy, reachability } = diagnostics
   const [nic, select] = useState('')
@@ -81,6 +85,7 @@ function Dashboard() {
   }, [state])
   function go(next: Page) {
     setOpenSingBox(false)
+    setRuleFocus(undefined)
     setPage(next)
     window.scrollTo(0, 0)
   }
@@ -91,8 +96,7 @@ function Dashboard() {
       <span className="mark proxy"><Wifi size={18}/></span><b className="grow">{item.name}</b><small><span>↓ {rate(item.rxBps).join(' ')}</span> <span>↑ {rate(item.txBps).join(' ')}</span></small>
       {item.id === selected?.id ? <Check className="blue" size={17}/> : <ChevronRight className="end"/>}
     </button>)}</div>
-    {page === 'overview' ? <button className="link" onClick={() => go('network')}>查看网络监控<ChevronRight size={15}/></button>
-      : <p className="note">速率按接口分别统计，不合并物理网卡和隧道流量。</p>}
+    <button className="link" onClick={() => go('network')}>查看网络拓扑<ChevronRight size={15}/></button>
   </section>
   const timeline = <section className="panel events"><div className="panel-head"><h2>最近事件</h2>
     <button className="link" onClick={() => go('events')}>诊断日志<ChevronRight size={15}/></button>
@@ -111,7 +115,7 @@ function Dashboard() {
       <header><h1>{pages[page].name}</h1>
         <div className="tools">
           {page === 'overview' && <ProxyStatus open={() => {go('apps'); setOpenSingBox(true)}}/>}
-          <span className="sampling">{network.warning ? '等待采样' : latest ? `更新于 ${clock(latest.sampledAt)}` : '等待更新'}</span>
+          {page !== 'network' && <span className="sampling">{network.warning ? '等待采样' : latest ? `更新于 ${clock(latest.sampledAt)}` : '等待更新'}</span>}
           <span className="mode"><Monitor size={15}/>本机</span>
         </div>
       </header>
@@ -119,10 +123,11 @@ function Dashboard() {
       {phase === 'stopFailed' && <div className="oc-setup" role="alert">清理尚未完成，NetDock 已保留在{tray}。请取消验证弹窗、查看诊断日志，再重试断开或退出。</div>}
       {page === 'overview' && <>
         <div className="first-row live">{traffic}{adapters}</div>
+        <UsagePanel/>
         {timeline}
       </>}
-      {page === 'network' && <>{traffic}{adapters}</>}
-      {page === 'apps' && <ApplicationCenter openSingBox={openSingBox} record={record} phase={phase} reachability={reachability} session={session} logs={() => go('events')}/>}
+      {page === 'network' && <Topology open={focus => {go('apps'); setOpenSingBox(true); setRuleFocus(focus)}}/>}
+      {page === 'apps' && <ApplicationCenter ruleFocus={ruleFocus} openSingBox={openSingBox} record={record} phase={phase} reachability={reachability} session={session} logs={() => go('events')}/>}
       {page === 'events' && <LogCenter {...diagnostics}/>}
       {page === 'settings' && <section className="panel"><div className="panel-head"><h2>运行与隐私</h2></div>
         <div className="row">关闭窗口<b>隐藏到{tray}，继续管理连接</b></div>
@@ -132,7 +137,7 @@ function Dashboard() {
         <div className="row">采样周期<b>2 秒</b></div>
         <div className="row">诊断日志<b>CLI 512 行 · 应用 200 条 · 后台 128 条</b></div>
         <button className="row" onClick={() => go('apps')}>OpenConnect 连接方案与凭据<ChevronRight size={16}/></button>
-        <p className="note">日志仅保留在内存中，可手动清空。关闭窗口不会停止托管。彻底退出时会先断开托管连接；若未确认清理完成，程序继续驻留。连接方案和授权的凭据保存在{credentialStore}，可在应用中心删除。</p>
+        <p className="note">总览流量统计在本机按天保存 30 天，可随时清空。诊断日志仅保留在内存中，可手动清空。关闭窗口不会停止托管。彻底退出时会先断开托管连接；若未确认清理完成，程序继续驻留。连接方案和授权的凭据保存在{credentialStore}，可在应用中心删除。</p>
       </section>}
     </main>
   </div>

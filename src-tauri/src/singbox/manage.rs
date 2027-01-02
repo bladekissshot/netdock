@@ -1,9 +1,19 @@
+#[cfg(windows)]
+use super::Link;
 use super::{
     fallback,
     import::{self, Snapshot},
-    office, runtime, startup, steam, storage, subscriptions, system, tun, Plan,
+    office, policy, runtime, startup, storage, subscriptions, system, tun, Plan,
 };
 use crate::{bindings, oc, BindingAccess};
+
+#[cfg(windows)]
+pub(crate) struct LinkClient {
+    pub busy: fn(&AppHandle) -> bool,
+    pub cancelled: fn(&AppHandle) -> bool,
+    pub protected: fn() -> bool,
+}
+
 use import::pool::{isp_selector, unsafe_tls, Pool, ISP_CHAIN};
 use serde_json::{json, Value};
 use std::{
@@ -58,6 +68,17 @@ impl Controller {
     }
 
     #[cfg(windows)]
+    pub(crate) fn ensure_link(&self, app: &AppHandle) -> Result<(), String> {
+        let mut state = self.0.try_lock().map_err(|_| BUSY)?;
+        state.init(&root(app)?);
+        if state.plan.switch_enabled() && state.plan.tun {
+            Ok(())
+        } else {
+            Err("请先在 sing-box 配置进程联动规则、允许应用中心切换并打开 TUN。".into())
+        }
+    }
+
+    #[cfg(windows)]
     pub(crate) fn isp_bypassed(&self, app: &AppHandle) -> Result<bool, String> {
         let mut state = self.0.try_lock().map_err(|_| BUSY)?;
         state.init(&root(app)?);
@@ -65,6 +86,8 @@ impl Controller {
     }
 }
 struct Active {
+    meter: std::sync::Arc<Mutex<super::usage::Meter>>,
+    labels: std::sync::Arc<super::topology::Labels>,
     // Pin the expected exit to the running core, even across pending edits and rollback.
     landing_ip: Option<std::net::IpAddr>,
     id: uuid::Uuid,
@@ -121,51 +144,14 @@ pub fn choose_app(app: &AppHandle) -> Result<Option<String>, String> {
 pub(super) fn compile(source: &Snapshot, plan: &Plan) -> Result<Value, String> {
     let mut sets = import::live::Sets::default();
     let mut cfg = import::compile_with(source, plan, Some(&mut sets))?;
-    let company = if plan.codex_isp || plan.codex_api {
-        #[cfg(target_os = "macos")]
-        return Err("请先解除 Windows 版 Codex 专用策略".into());
-        #[cfg(windows)]
-        {
-            if !plan.tun || plan.codex_isp == plan.codex_api {
-                return Err("Codex 专用策略需要应用 TUN".into());
-            }
-            let company = crate::codex::company_host()?;
-            install_codex_rules(&mut cfg, &company, plan.codex_isp)?;
-            provider_selector(&mut cfg, &mut sets, plan.codex_isp)?;
-            company
-        }
-    } else {
-        let rules = web_rules(&mut cfg)?;
-        cfg["route"]["rules"]
-            .as_array_mut()
-            .ok_or(NO_SOURCE)?
-            .splice(0..0, rules);
-        String::new()
-    };
-    // User-pinned sites have the same priority as account sites, including
-    // when a different mode is selected for the explicit normal listener.
     sets.add(
         import::live::OFFICE,
-        vec![office::candidates(plan, &source.oc_domains, &company)],
+        vec![office::candidates(plan, &source.oc_domains, "")],
     );
+    policy::install(&mut cfg, plan, &mut sets)?;
     sets.install(&mut cfg, plan)?;
-    for section in ["route", "dns"] {
-        let rules = cfg[section]["rules"].as_array_mut().ok_or(NO_SOURCE)?;
-        for i in (0..rules.len()).rev() {
-            if rules[i]["domain_suffix"] == json!(ISP_WEB_DOMAINS) {
-                let mut pinned = rules[i].clone();
-                pinned.as_object_mut().unwrap().remove("domain_suffix");
-                pinned["rule_set"] = json!([import::live::PINNED]);
-                rules.insert(i + 1, pinned);
-            }
-        }
-    }
     let vpn = system::vpn_routes(plan.tun)?;
     if plan.tun {
-        if plan.apps.is_empty() && !plan.codex_isp && !plan.codex_api {
-            return Err("应用 TUN 至少需要一条进程规则".into());
-        }
-        restrict_tun(&mut cfg, &[], import::BROWSERS)?;
         #[cfg(windows)]
         if plan.system_proxy {
             cfg["inbounds"].as_array_mut().ok_or(NO_SOURCE)?.push(json!({
@@ -184,8 +170,7 @@ pub(super) fn compile(source: &Snapshot, plan: &Plan) -> Result<Value, String> {
         }
         cfg["inbounds"].as_array_mut().ok_or(NO_SOURCE)?.push(tun);
     }
-    steam::install(&mut cfg, plan)?;
-    office::install(&mut cfg, plan, &vpn, &source.oc_domains, &company)?;
+    office::install(&mut cfg, plan, &vpn, &source.oc_domains, "")?;
     if plan.tun {
         tun::install(&mut cfg)?;
     }
@@ -202,7 +187,7 @@ const MANAGED_CORE: &str = r"/Contents/Resources/core/sing-box$";
 const MANAGED_CORE: &str =
     r"(?i)[\\/]app\.netdock\.desktop[\\/]singbox[\\/]core[\\/]sing-box\.exe$";
 
-fn udp_reentry_guard() -> Value {
+pub(super) fn udp_reentry_guard() -> Value {
     json!({
         "inbound":["app-tun"], "network":"udp",
         "process_path_regex":[MANAGED_CORE],
@@ -210,253 +195,71 @@ fn udp_reentry_guard() -> Value {
     })
 }
 
-fn restrict_tun(cfg: &mut Value, apps: &[super::AppRule], browsers: &str) -> Result<(), String> {
-    let has_live_apps = cfg["route"]["rule_set"]
-        .as_array()
-        .is_some_and(|sets| sets.iter().any(|s| s["tag"] == import::live::ALLOWED));
-    let mut allowed = vec![browsers.to_owned()];
-    for app in apps {
-        if app.enabled && app.target != "direct" {
-            allowed.push(import::pattern(&app.path)?);
-        }
-    }
-    // Codex, its packaged runtime, and the NetDock probe already have
-    // narrowly scoped priority rules. Stop all other unidentified/unlisted
-    // sockets before HTTP/TLS/QUIC sniffing, UDP rejects or domain routing.
-    let rules = cfg["route"]["rules"].as_array_mut().ok_or(NO_SOURCE)?;
-    // Preserve the TUN gateway DNS handler. All DIRECT shortcuts, including
-    // the default allowlist miss, must come after the re-entry guard.
-    let dns = rules
-        .iter()
-        .position(|r| r["action"] == "hijack-dns")
-        .ok_or(NO_SOURCE)?;
-    rules.insert(dns + 1, udp_reentry_guard());
-    let web = rules
-        .iter()
-        .position(|r| r["action"] == "sniff")
-        .ok_or(NO_SOURCE)?;
-    rules.insert(
-        web,
-        json!({"type":"logical","mode":"and","rules":[
-        {"inbound":["app-tun","wininet"]},{"process_path_regex":allowed,"invert":true}
-    ],"outbound":"direct"}),
-    );
-    if has_live_apps {
-        rules[web]["rules"]
-            .as_array_mut()
-            .ok_or(NO_SOURCE)?
-            .push(json!({"rule_set":[import::live::ALLOWED],"invert":true}));
-    }
-    cfg["route"]["find_process"] = json!(true);
-
-    // Windows DNS Client often owns the socket instead of the caller.
-    // Use a non-proxied resolver for shared lookups after the narrowly
-    // scoped office / account rules. Never send the TUN resolver to itself.
-    let direct = import::direct_resolver(cfg)
-        .and_then(|s| s["tag"].as_str())
-        .ok_or(NO_SOURCE)?
-        .to_owned();
-    let dns = cfg["dns"]["rules"].as_array_mut().ok_or(NO_SOURCE)?;
-    let web_dns = dns
-        .iter()
-        .position(|r| r["server"] == "codex-isp-dns")
-        .ok_or(NO_SOURCE)?;
-    dns.insert(web_dns + 1, json!({"inbound":["app-tun"],"server":direct}));
-    Ok(())
-}
-// Match the package root, including the independently versioned PrimaryRuntime.
-// Names like node.exe and pwsh.exe alone would redirect unrelated system tools.
-#[cfg(windows)]
-const CODEX_EXE: &str = r"(?i)(^|\\)(codex|chatgpt|codex-app-server)\.exe$";
-// The installed Skydive binary also matches CODEX_PACKAGE. Only subscription
-// mode adds the shell alias, resource path and bare-name fallback. Do not
-// persist these as general application rules when changing providers.
-#[cfg(windows)]
-const SKYDIVE_SUBSCRIPTION: &str = r"(?i)(^skydive\.exe$|[\\/]resources[\\/]skydive[\\/]skydive\.exe$|(^|[\\/])openai-skydive-taskbar\.exe$)";
-#[cfg(windows)]
-const CODEX_PACKAGE: &str = r"(?i)\\WindowsApps\\OpenAI\.Codex(_[^\\]+__2p2nqsd0c76g0|PrimaryRuntime\.v[^\\]+__3k8sg7r9htsxt)\\.+\.exe$";
-use super::web::ISP_WEB_DOMAINS;
-fn web_rules(cfg: &mut Value) -> Result<Vec<Value>, String> {
-    let mut priority = vec![
-        json!({"inbound":["app-tun"],"ip_cidr":[format!("{}/32", system::TUN_PEER),"fdfe:dcba:9876::2/128"],"port":53,"action":"hijack-dns"}),
-    ];
-    // Only selected processes and known browsers reach this TUN sniffer.
-    // Explicit CONNECT requests already carry the hostname.
-    priority.push(json!({"type":"logical","mode":"and","rules":[
-        {"inbound":["app-tun"],"port":[80,443]},
-        {"ip_is_private":true,"invert":true}
-    ],"action":"sniff","sniffer":["http","tls","quic"],"timeout":"500ms"}));
-    priority.extend(super::web::pinned(cfg)?);
-    Ok(priority)
-}
-
-// Keep the account-site and fixed-inlet policies independent of the
-// desktop provider. Its selector is changed only in the verified switch
-// transaction after the desktop has closed.
-#[cfg(windows)]
-fn provider_selector(
-    cfg: &mut Value,
-    sets: &mut import::live::Sets,
-    subscription: bool,
-) -> Result<(), String> {
-    let selected = if subscription { "isp" } else { "proxy" };
-    cfg["outbounds"]
-        .as_array_mut()
-        .ok_or(NO_SOURCE)?
-        .push(json!({
-            "type":"selector","tag":"nd-provider","outbounds":["isp","proxy"],
-            "default":selected,"interrupt_exist_connections":true
-        }));
-    let mut apps = vec![CODEX_EXE, CODEX_PACKAGE];
-    if subscription {
-        apps.push(SKYDIVE_SUBSCRIPTION);
-    }
-    sets.add("nd-live-provider", vec![json!({"process_path_regex":apps})]);
-    for r in cfg["route"]["rules"].as_array_mut().ok_or(NO_SOURCE)? {
-        let desktop = r["process_path_regex"][0] == CODEX_EXE;
-        if desktop {
-            r.as_object_mut()
-                .ok_or(NO_SOURCE)?
-                .remove("process_path_regex");
-            r["rule_set"] = json!(["nd-live-provider"]);
-        }
-        if (desktop || r["process_path_regex"][0] == PROBE_EXE) && r["outbound"] == selected {
-            r["outbound"] = json!("nd-provider");
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-const PROBE_EXE: &str = r"(?i)(^|\\)netdock\.exe$";
-
-#[cfg(windows)]
-fn install_codex_rules(cfg: &mut Value, company: &str, subscription: bool) -> Result<(), String> {
-    if !subscription && company.is_empty() {
-        return Err("未找到公司 API 网关，未启用普通代理分流".into());
-    }
-    let outbound = if subscription { "isp" } else { "proxy" };
-    let mut app = vec![CODEX_EXE, CODEX_PACKAGE];
-    if subscription {
-        app.push(SKYDIVE_SUBSCRIPTION);
-    }
-    let mut web = web_rules(cfg)?;
-    let mut priority = vec![
-        web.remove(0), // TUN DNS must precede all private-address exceptions.
-        json!({"process_path_regex":app,"ip_is_private":true,"outbound":"direct"}),
-        json!({"process_path_regex":app,"network":"udp","port":443,"action":"reject"}),
-    ];
-    if !company.is_empty() {
-        cfg["dns"]["servers"]
-            .as_array_mut()
-            .ok_or(NO_SOURCE)?
-            .push(json!({"type":"local","tag":"codex-office-dns"}));
-        cfg["dns"]["rules"]
-            .as_array_mut()
-            .ok_or(NO_SOURCE)?
-            .insert(0, json!({"domain":[company],"server":"codex-office-dns"}));
-        cfg["outbounds"].as_array_mut().ok_or(NO_SOURCE)?.push(json!({"type":"direct","tag":"codex-office","domain_resolver":{"server":"codex-office-dns"}}));
-        priority.push(json!({"domain":[company],"outbound":"codex-office"}));
-    }
-    priority.push(json!({"process_path_regex":app,"outbound":outbound}));
-    // The desktop's native, account-free test socket follows the same route.
-    priority.push(json!({"inbound":["app-tun"],"process_path_regex":[PROBE_EXE],"network":"tcp","port":443,"outbound":outbound}));
-    priority.extend(web);
-    // Shell clients use the fixed listener. Imported direct rules must not
-    // divert their public HTTP requests before the original fixed rule.
-    priority.push(json!({"inbound":["fixed"],"ip_is_private":true,"outbound":"direct"}));
-    priority.push(json!({"inbound":["fixed"],"network":"udp","port":443,"action":"reject"}));
-    priority.push(json!({"inbound":["fixed"],"outbound":"isp"}));
-    cfg["route"]["find_process"] = json!(true);
-    cfg["route"]["rules"]
-        .as_array_mut()
-        .ok_or(NO_SOURCE)?
-        .splice(0..0, priority);
-    Ok(())
-}
-
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CodexRoute {
+pub(crate) struct LinkedRoute {
     id: uuid::Uuid,
     pub port: u16,
     pub ip: std::net::IpAddr,
+    pub region: Option<[u8; 2]>,
     pub protected: bool,
     pub isp_bypass: bool,
-    pub api: bool,
+    pub normal: bool,
     pub normal_port: u16,
 }
 #[cfg(windows)]
-impl CodexRoute {
+impl LinkedRoute {
     pub fn verify(self) -> Result<(), String> {
         if self.isp_bypass {
-            return Err("ISP 已熔断，当前使用 Proxy，无法核验日本静态 IP。".into());
+            return Err("ISP 已熔断，当前使用 Proxy，无法核验静态 IP。".into());
         }
-        match system::trace(self.port) {
+        match system::trace(self.port, self.region) {
             Some((addr, true)) if addr == self.ip => Ok(()),
-            Some(_) => Err("出口不符合预期的日本静态 IP，未放行登录".into()),
-            None => Err("未能从 ISP 入口确认出口地址和日本地区，请检查代理链".into()),
+            Some(_) => Err("出口不符合预期的静态 IP，未放行登录".into()),
+            None => Err("未能从 ISP 入口确认出口地址和配置的地区，请检查代理链".into()),
         }
     }
 }
 #[cfg(windows)]
-fn route(active: &mut Active) -> Option<CodexRoute> {
+fn route(active: &mut Active) -> Option<LinkedRoute> {
     if !active.running.alive() {
         return None;
     }
     let ip = active.landing_ip?;
-    let tun = active.plan.tun && runtime::tun_up();
-    Some(CodexRoute {
+    let tun = active.plan.switch_enabled() && active.plan.tun && runtime::tun_up();
+    Some(LinkedRoute {
         id: active.id,
         port: active.plan.isp_port,
         ip,
-        protected: active.plan.codex_isp && tun && !active.plan.isp_bypass,
+        region: active.plan.region(),
+        protected: active.plan.linked() == Some(Link::Isp) && tun && !active.plan.isp_bypass,
         isp_bypass: active.plan.isp_bypass,
-        api: active.plan.codex_api && tun,
+        normal: active.plan.linked() == Some(Link::Normal) && tun,
         normal_port: active.plan.port,
     })
 }
 #[cfg(windows)]
-pub(crate) fn codex_route(app: &AppHandle) -> Option<CodexRoute> {
+pub(crate) fn linked_route(app: &AppHandle) -> Option<LinkedRoute> {
     let controller = app.state::<Controller>();
     let mut state = controller.0.try_lock().ok()?;
     route(state.active.as_mut()?)
 }
 #[cfg(windows)]
-fn set_codex_mode(plan: &mut Plan, subscription: bool) {
-    plan.tun = true;
-    plan.codex_isp = subscription;
-    plan.codex_api = !subscription;
-    plan.apps.retain(|a| {
-        !matches!(
-            Path::new(&a.path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str(),
-            "codex.exe" | "chatgpt.exe" | "codex-app-server.exe"
-        )
-    });
-    for name in ["codex.exe", "ChatGPT.exe"] {
-        plan.apps.insert(
-            0,
-            super::AppRule {
-                enabled: true,
-                path: name.into(),
-                target: if subscription { "isp" } else { "normal" }.into(),
-            },
-        );
+fn change_link(plan: &mut Plan, link: Link) -> Result<(), String> {
+    if !plan.switch_enabled() || !plan.tun {
+        return Err("请先配置联动出口并在分流概览允许切换，再启用 TUN。".into());
     }
+    plan.routing.as_mut().ok_or(NO_SOURCE)?.linked = link;
+    Ok(())
 }
 
 #[cfg(windows)]
-impl CodexRoute {
-    pub fn matches_mode(self, subscription: bool) -> bool {
-        if subscription {
+impl LinkedRoute {
+    pub fn matches_mode(self, link: Link) -> bool {
+        if link == Link::Isp {
             self.protected
         } else {
-            self.api
+            self.normal
         }
     }
     pub fn normal_reachable(self) -> bool {
@@ -465,13 +268,13 @@ impl CodexRoute {
 }
 
 // The desktop is closed before the adapter changes. Never hold the state
-// mutex during login, network checks or config edits. Codex's busy flag
+// mutex during login, network checks or config edits. The client's busy flag
 // excludes other writers until the operation has committed or rolled back.
 #[cfg(windows)]
-pub(crate) fn with_codex_route<T>(
+pub(crate) fn with_linked_route<T>(
     app: &AppHandle,
-    subscription: bool,
-    work: impl FnOnce(CodexRoute) -> Result<T, String>,
+    link: Link,
+    work: impl FnOnce(LinkedRoute) -> Result<T, String>,
 ) -> Result<T, String> {
     let controller = app.state::<Controller>();
     let mut state = controller.0.lock().map_err(|_| BUSY)?;
@@ -485,7 +288,7 @@ pub(crate) fn with_codex_route<T>(
         .active
         .as_mut()
         .and_then(route)
-        .filter(|r| r.matches_mode(subscription))
+        .filter(|r| r.matches_mode(link))
     {
         drop(state);
         return work(current);
@@ -497,17 +300,19 @@ pub(crate) fn with_codex_route<T>(
         .as_ref()
         .map(|a| (a.plan.clone(), a.config.clone(), a.landing_ip));
     let mut plan = saved.clone();
-    set_codex_mode(&mut plan, subscription);
+    change_link(&mut plan, link)?;
     let cfg = compile(state.source.as_ref().ok_or(NO_SOURCE)?, &plan)?;
     fallback::check(&storage::exe(&dir), &cfg, &plan)?;
-    if crate::codex::cancelled(app) {
+    if (app.state::<LinkClient>().cancelled)(app) {
         return Err("操作已取消".into());
     }
     let hot = previous.as_ref().is_some_and(|(old, prior, _)| {
         let mut changed = old.clone();
-        set_codex_mode(&mut changed, subscription);
+        if change_link(&mut changed, link).is_err() {
+            return false;
+        }
         old.tun
-            && (old.codex_api || old.codex_isp)
+            && old.linked().is_some()
             && changed == plan
             && prior["route"]["rules"] == cfg["route"]["rules"]
             && prior["inbounds"] == cfg["inbounds"]
@@ -542,8 +347,8 @@ pub(crate) fn with_codex_route<T>(
     let result = started
         .and_then(|_| {
             current
-                .filter(|r| r.matches_mode(subscription))
-                .ok_or_else(|| "无法确认 Codex 应用 TUN 和目标出口".to_owned())
+                .filter(|r| r.matches_mode(link))
+                .ok_or_else(|| "无法确认 应用 TUN 和目标出口".to_owned())
         })
         .and_then(work);
     let Err(error) = result else { return result };
@@ -602,11 +407,17 @@ fn probe(plan: &Plan, expected: Option<std::net::IpAddr>) -> String {
     if plan.isp_bypass {
         return format!("常规入口 {normal} · ISP 入口（已熔断，走 Proxy）{fixed}。可在「订阅」单独测试 ISP 地址。");
     }
-    let (a, b) = thread::scope(|s| {
+    let (a, trace) = thread::scope(|s| {
         let first = s.spawn(|| system::egress(plan.port));
-        let other = system::egress(plan.isp_port);
+        let other = system::trace(plan.isp_port, plan.region());
         (first.join().unwrap_or(None), other)
     });
+    let b = trace.map(|(ip, _)| ip);
+    let region = match (plan.region(), trace) {
+        (Some(_), Some((_, true))) => "出口地区符合预期。",
+        (Some(_), _) => "未确认预期出口地区。",
+        _ => "",
+    };
     let route = match (a, b) {
         (Some(x), Some(y)) if x == y => "两入口观测到相同出口，请检查规则",
         (Some(_), Some(_)) => "两入口出口不同",
@@ -617,7 +428,7 @@ fn probe(plan: &Plan, expected: Option<std::net::IpAddr>) -> String {
         (Some(_), Some(_)) => "ISP 公网 IP 与预期出口不同，请核对供应商出口",
         _ => "未确认 ISP 公网 IP",
     };
-    format!("常规入口 {normal} · ISP 入口 {fixed}。{route}。{landing}。")
+    format!("常规入口 {normal} · ISP 入口 {fixed}。{route}。{landing}。{region}")
 }
 
 fn unavailable(missing: &Value, key: &str, id: &str) -> bool {
@@ -731,13 +542,6 @@ impl Active {
 impl State {
     fn load(&mut self, dir: &Path) -> Result<(), String> {
         let (source, plan) = storage::load(dir)?;
-        #[cfg(windows)]
-        let mut plan = plan;
-        #[cfg(windows)]
-        // Older builds kept ISP enabled when returning to the company API.
-        if plan.codex_api || plan.codex_isp {
-            set_codex_mode(&mut plan, !crate::codex::in_company_mode());
-        }
         self.source = Some(source);
         self.plan = plan;
         Ok(())
@@ -761,8 +565,7 @@ impl State {
         plan.port != prev.port
             || plan.isp_port != prev.isp_port
             || plan.tun != prev.tun
-            || plan.codex_isp != prev.codex_isp
-            || plan.codex_api != prev.codex_api
+            || plan.routing != prev.routing
             || (cfg!(windows) && plan.tun && plan.system_proxy && !active.wininet())
             || unavailable(&self.missing, "node", &plan.node)
             || unavailable(&self.missing, "isp", &plan.isp)
@@ -774,7 +577,7 @@ impl State {
             own.system_proxy = self.active.as_ref().is_some_and(Active::wininet);
         }
         json!({"catalog":self.source.as_ref().map(|s|&s.catalog),"plan":self.plan,"active":active,
-          "ispSites":ISP_WEB_DOMAINS,"autoConnect":self.preference.auto_connect,"starting":self.starting,
+          "autoConnect":self.preference.auto_connect,"starting":self.starting,
           "startupError":self.startup_error,"google":self.active.as_ref().and_then(|a|a.sample.get()),
           "ipv6":self.active.as_ref().and_then(|a|a.ipv6.as_ref()).map(|s|s.view()),
           "running":active.is_some(),"needsRestart":self.needs_restart(&self.plan),
@@ -810,10 +613,13 @@ impl State {
             return Ok(());
         }
         #[cfg(windows)]
-        if crate::codex::busy(app)
-            || (active.plan.codex_isp && !crate::codex::in_company_mode() && active.running.alive())
+        if (app.state::<LinkClient>().busy)(app)
+            || (active.plan.switch_enabled()
+                && active.plan.linked() == Some(Link::Isp)
+                && (app.state::<LinkClient>().protected)()
+                && active.running.alive())
         {
-            return Err("Codex 会话受保护，已暂停自动重建 TUN".into());
+            return Err("联动会话受保护，已暂停自动重建 TUN".into());
         }
         let now = Instant::now();
         if self
@@ -856,6 +662,9 @@ impl State {
             // If the host takes longer than the stop timeout, a late exit
             // must not be interpreted as a crash and undo the user's stop.
             active.watch = None;
+            if let (Some(root), Ok(mut meter)) = (dir.parent(), active.meter.lock()) {
+                meter.collect(root, active.running.connections());
+            }
             active.running.stop()?;
         }
         self.active = None;
@@ -894,6 +703,13 @@ impl State {
             session.start();
         }
         self.active = Some(Active {
+            meter: Default::default(),
+            labels: self
+                .source
+                .as_ref()
+                .and_then(|s| Pool::new(s).ok().map(|p| p.labels(s)))
+                .unwrap_or_default()
+                .into(),
             landing_ip,
             id: uuid::Uuid::new_v4(),
             watch: Some(tun::Watch::default()),
@@ -941,7 +757,7 @@ impl State {
             });
         if let Err(e) = result {
             #[cfg(windows)]
-            let provider_switch = crate::codex::busy(app);
+            let provider_switch = (app.state::<LinkClient>().busy)(app);
             #[cfg(target_os = "macos")]
             let provider_switch = false;
             let rollback = previous
@@ -989,13 +805,7 @@ impl State {
             "ipv6Mode" => plan.ipv6_mode = edit.ipv6_mode,
             "domains" => plan.domains.clone_from(&edit.domains),
             "baseRules" => plan.base_rules.clone_from(&edit.base_rules),
-            "apps" => {
-                plan.apps.clone_from(&edit.apps);
-                #[cfg(windows)]
-                if plan.codex_isp || plan.codex_api {
-                    set_codex_mode(plan, plan.codex_isp);
-                }
-            }
+            "apps" => plan.apps.clone_from(&edit.apps),
             _ => unreachable!(),
         };
         let mut saved = self.plan.clone();
@@ -1014,9 +824,9 @@ impl State {
             }
             self.plan = saved;
             return Ok(match (self.plan.isp_bypass, self.active.is_some()) {
-                (true, true) => "ISP 已熔断，原走 ISP 的网站和应用已切到 Proxy。",
+                (true, true) => "ISP 已熔断。禁止回退的规则仍使用 ISP，其他 ISP 流量已切到 Proxy。",
                 (false, true) => "已取消熔断，恢复原 ISP 分流。",
-                (true, false) => "已保存熔断设置，启动后原 ISP 流量将走 Proxy。",
+                (true, false) => "已保存熔断设置。启动后仅禁止回退的规则继续使用 ISP。",
                 (false, false) => "已取消熔断，启动后沿用原 ISP 分流。",
             }
             .into());
@@ -1082,8 +892,8 @@ impl State {
             return Ok(());
         };
         #[cfg(windows)]
-        if crate::codex::busy(app) {
-            return Err("Codex 正在切换，未自动更改代理".into());
+        if (app.state::<LinkClient>().busy)(app) {
+            return Err("联动应用正在切换，未自动更改代理".into());
         }
         let cfg = compile(self.source.as_ref().ok_or(NO_SOURCE)?, &plan)?;
         fallback::check(&storage::exe(dir), &cfg, &plan)?;
@@ -1091,6 +901,114 @@ impl State {
         self.notice.clear();
         Ok(())
     }
+}
+
+pub(crate) fn monitor_usage(app: AppHandle) {
+    let Ok(root) = app.path().app_local_data_dir() else {
+        return;
+    };
+    thread::spawn(move || {
+        while !app
+            .state::<oc::Controller>()
+            .finished
+            .load(Ordering::SeqCst)
+        {
+            if exiting(&app) {
+                thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            let controller = app.state::<Controller>();
+            if let Ok(mut state) = controller.0.try_lock() {
+                if let Some(active) = state.active.as_mut() {
+                    let meter = active.meter.clone();
+                    let snapshot = active.running.connections();
+                    if let Ok(mut tracker) = meter.lock() {
+                        // Keep disk work outside the controller lock. The meter lock
+                        // serializes this snapshot with the final one at core shutdown.
+                        drop(state);
+                        tracker.collect(&root, snapshot);
+                    };
+                }
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
+pub(crate) fn usage_status(app: &AppHandle) -> Value {
+    let ready = app
+        .try_state::<crate::api::Availability>()
+        .is_some_and(|s| s.0);
+    let control = app.state::<Controller>();
+    let Ok(state) = control.0.lock() else {
+        return json!({"status":"busy","apiReady":ready});
+    };
+    let Some(active) = &state.active else {
+        return json!({"status":if state.starting{"starting"}else{"stopped"},"apiReady":ready});
+    };
+    let Ok(meter) = active.meter.lock() else {
+        return json!({"status":"busy","apiReady":ready});
+    };
+    json!({"status":if meter.error.is_some(){"error"}else if meter.last==0{"starting"}else{"running"},
+       "sampledAt":meter.last,"warning":meter.error,"apiReady":ready})
+}
+
+pub(crate) fn clear_usage(app: &AppHandle) -> Result<(), String> {
+    let controller = app.state::<Controller>();
+    let mut state = controller.0.lock().map_err(|_| BUSY)?;
+    let root = app.path().app_local_data_dir().map_err(|_| DIR)?;
+    if let Some(active) = state.active.as_mut() {
+        let mut meter = active.meter.lock().map_err(|_| BUSY)?;
+        meter.collect(&root, active.running.connections());
+        if let Some(error) = meter.error {
+            return Err(error.into());
+        }
+    }
+    super::usage::clear(&root).map_err(Into::into)
+}
+
+// No reconciliation, probes, credentials or live writes from the read API.
+pub(crate) fn inspect(app: Option<&AppHandle>, dir: &Path) -> Result<Value, String> {
+    fn export(state: &State, online: bool) -> Value {
+        let mut v = if online {
+            state.view(String::new())
+        } else {
+            json!({"plan":state.plan,"active":null,"running":null,"autoConnect":state.preference.auto_connect,
+                "catalog":state.source.as_ref().map(|s|&s.catalog)})
+        };
+        if let Some(fields) = v.as_object_mut() {
+            fields.remove("notice");
+        }
+        v["configured"] = json!(state.source.is_some());
+        v["subscriptions"] = json!([]);
+        v["landings"] = json!([]);
+        if let Some(source) = &state.source {
+            v["final"] = source.template["route"]["final"].clone();
+            let groups = subscriptions::list(source);
+            v["subscriptions"]=Value::Array(groups.as_array().into_iter().flatten().enumerate().map(|(i,g)|
+                json!({"name":source.catalog["groups"][i],"enabled":g["enabled"],"count":g["count"]})).collect());
+            let entries =
+                source.landing_list(state.active.as_ref().map(|a| (&a.config, a.landing_ip)));
+            v["landings"]=Value::Array(source.catalog["landings"].as_array().into_iter().flatten().map(|l|{
+                let entry=entries["entries"].as_array().and_then(|list|list.iter().find(|e|e["id"]==l["id"]));
+                json!({"name":l["name"],"primary":l["primary"],"live":entry.map(|e|&e["live"]),
+                    "authenticated":entry.map(|e|&e["auth"]),"hasExpectedIp":entry.is_some_and(|e|e["expectedIp"].is_string())})
+            }).collect());
+        }
+        v
+    }
+    if let Some(app) = app {
+        let control = app.state::<Controller>();
+        let mut state = control.0.lock().map_err(|_| BUSY)?;
+        state.init(dir);
+        return Ok(export(&state, true));
+    }
+    let mut state = State::default();
+    if dir.join(storage::PROFILE).exists() {
+        state.load(dir)?
+    }
+    state.preference = startup::Preference::load(dir)?;
+    Ok(export(&state, false))
 }
 
 pub fn handle(
@@ -1102,7 +1020,7 @@ pub fn handle(
     let controller = app.state::<Controller>();
     let mut state = if matches!(
         action,
-        "view" | "status" | "summary" | "subscriptions" | "landingList" | "testLines"
+        "view" | "status" | "summary" | "topology" | "subscriptions" | "landingList" | "testLines"
     ) {
         controller.0.lock().map_err(|_| BUSY)?
     } else {
@@ -1118,6 +1036,18 @@ pub fn handle(
     if exiting(app) {
         return Err(BUSY.into());
     }
+    if action == "topology" {
+        let Some(active) = state.active.as_mut() else {
+            return Ok(
+                json!({"status": if state.starting { "starting" } else { "stopped" }, "flows":[]}),
+            );
+        };
+        let body = active.running.connections()?;
+        let plan = active.plan.clone();
+        let labels = active.labels.clone();
+        drop(state);
+        return super::topology::snapshot(&body, &plan, &labels);
+    }
     if action == "summary" {
         return Ok(
             json!({"running":state.active.is_some(),"starting":state.starting,
@@ -1128,9 +1058,9 @@ pub fn handle(
     if !matches!(
         action,
         "view" | "status" | "folder" | "subscriptions" | "landingList"
-    ) && crate::codex::busy(app)
+    ) && (app.state::<LinkClient>().busy)(app)
     {
-        return Err("Codex 正在检查或切换网络，请稍后操作".into());
+        return Err("联动应用正在检查或切换网络，请稍后操作".into());
     }
     let dir = root(app)?;
     state.init(&dir);
@@ -1143,13 +1073,6 @@ pub fn handle(
     }
     if state.starting && !matches!(action, "view" | "status" | "disableStartup") {
         return Err("sing-box 正在自动连接，请稍后再操作".into());
-    }
-    #[cfg(windows)]
-    if state.active.as_ref().is_some_and(|a| a.plan.codex_isp)
-        && action == "stop"
-        && !crate::codex::in_company_mode()
-    {
-        return Err("请先切回公司 API，避免在订阅会话运行时重启或停止代理".into());
     }
     let mut notice = String::new();
     match action {
@@ -1371,26 +1294,6 @@ pub fn handle(
             // A stale settings draft cannot cancel the independent switch.
             plan.isp_bypass = state.plan.isp_bypass;
             system::normalize(&mut plan)?;
-            #[cfg(windows)]
-            if action != "check"
-                && state.plan.codex_api
-                && (!plan.codex_api || !plan.tun || plan.port != state.plan.port)
-            {
-                return Err("公司 API 模式下请保留应用 TUN 和命令行使用的普通代理端口。如已切换模式，请刷新方案".into());
-            }
-            #[cfg(windows)]
-            if action != "check"
-                && (state.plan.codex_isp || state.active.as_ref().is_some_and(|a| a.plan.codex_isp))
-                && (!plan.codex_isp || !plan.tun || plan.isp_port != state.plan.isp_port)
-                && !crate::codex::in_company_mode()
-            {
-                return Err("请先切回公司 API，再解除 Codex 专用分流或更改固定 ISP 端口".into());
-            }
-            #[cfg(windows)]
-            if plan.codex_isp || plan.codex_api {
-                let sub = plan.codex_isp;
-                set_codex_mode(&mut plan, sub);
-            }
             let cfg = compile(state.source.as_ref().ok_or(NO_SOURCE)?, &plan)?;
             fallback::check(&storage::exe(&dir), &cfg, &plan)?;
             match action {
@@ -1411,12 +1314,6 @@ pub fn handle(
                     } else {
                         if action == "apply" {
                             return Err("当前内核无法直接应用这些设置，请刷新状态".into());
-                        }
-                        #[cfg(windows)]
-                        if state.active.as_ref().is_some_and(|a| a.plan.codex_isp)
-                            && !crate::codex::in_company_mode()
-                        {
-                            return Err("请先切回公司 API，避免在订阅会话运行时重启代理".into());
                         }
                         state.activate(&dir, plan, &cfg, app, Activation::Explicit)?;
                     }
@@ -1614,7 +1511,7 @@ mod tests {
             target: "isp".into(),
             enabled: true,
         });
-        set_codex_mode(&mut original, true);
+        original.tun = true;
         let mut state = State {
             plan: original.clone(),
             source: Some(import::tests::profile()),
@@ -1705,8 +1602,7 @@ mod tests {
             plan.isp_bypass = false;
             runtime::check(&exe, &compile(&source, &plan)?)?;
             plan.tun = false;
-            plan.codex_api = false;
-            plan.codex_isp = false;
+            plan.routing = Some(Default::default());
             plan.system_proxy = false;
             plan.clear_proxy = false;
             let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1720,10 +1616,10 @@ mod tests {
             let mut running = runtime::start(&exe, &cfg, false, [plan.port, plan.isp_port])?;
             thread::sleep(Duration::from_secs(4));
             let ms = startup::https(plan.isp_port);
-            let matched = system::trace(plan.isp_port) == Some((ip, true));
+            let matched = system::trace(plan.isp_port, saved.region()) == Some((ip, true));
             running.stop()?;
             println!(
-                "gateway port={} https_ms={ms:?} pinned_jp={matched}",
+                "gateway port={} https_ms={ms:?} pinned_exit={matched}",
                 entry["port"]
             );
             assert!(matched && ms.is_some());
@@ -1780,8 +1676,8 @@ mod tests {
         plan.port = a.local_addr().unwrap().port();
         plan.isp_port = b.local_addr().unwrap().port();
         plan.tun = false;
-        plan.codex_isp = false;
-        plan.codex_api = false;
+        plan.routing = Some(Default::default());
+
         plan.system_proxy = false;
         plan.clear_proxy = false;
         let cfg = compile(&source, &plan)?;
@@ -1808,201 +1704,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn provider_roundtrip_replaces_only_managed_app_rules() {
-        let mut plan = Plan {
-            system_proxy: true,
-            ..Plan::default()
-        };
-        plan.apps.push(super::super::AppRule {
-            enabled: true,
-            path: "other.exe".into(),
-            target: "isp".into(),
-        });
-        for sub in [true, false, false, true] {
-            set_codex_mode(&mut plan, sub);
-            assert!(plan.system_proxy && !plan.clear_proxy);
-            assert!(plan.tun && plan.codex_api != sub && plan.codex_isp == sub);
-            assert_eq!(plan.apps.len(), 3);
-            assert_eq!(plan.apps[2].path, "other.exe");
-            assert_eq!(plan.apps[2].target, "isp");
-            assert!(plan.apps[..2]
-                .iter()
-                .all(|a| a.target == if sub { "isp" } else { "normal" }));
-            plan = serde_json::from_value(serde_json::to_value(&plan).unwrap()).unwrap();
-        }
-    }
-
-    #[test]
-    fn tun_allowlist_precedes_web_and_shared_dns_uses_direct_resolver() {
-        let mut cfg = json!({"dns":{"servers":[{"tag":"local","type":"https"},
-            {"tag":"remote","type":"https","detour":"proxy"}],"rules":[{"server":"remote"}]},
-            "outbounds":[], "route":{"rules":[]}});
-        install_codex_rules(&mut cfg, "work.example.invalid", true).unwrap();
-        let apps = [
-            ("selected.exe", "normal"),
-            (r"C:\Work\tool.exe", "isp"),
-            ("blocked.exe", "block"),
-            ("manual.exe", "direct"),
-        ]
-        .map(|(path, target)| super::super::AppRule {
-            enabled: true,
-            path: path.into(),
-            target: target.into(),
-        });
-        restrict_tun(&mut cfg, &apps, import::BROWSERS).unwrap();
-        let rules = cfg["route"]["rules"].as_array().unwrap();
-        let sniff = rules.iter().position(|r| r["action"] == "sniff").unwrap();
-        assert_eq!(rules[0]["action"], "hijack-dns");
-        assert_eq!(rules[1], udp_reentry_guard());
-        assert!(sniff > 2);
-        let core = regex::Regex::new(MANAGED_CORE).unwrap();
-        assert!(core.is_match(
-            r"C:\Users\user\AppData\Local\app.netdock.desktop\singbox\core\sing-box.exe"
-        ));
-        assert!(!core.is_match(r"D:\Other\sing-box.exe"));
-        assert!(!core.is_match(r"C:\Games\game.exe"));
-        let guard = &rules[sniff - 1];
-        assert_eq!(guard["outbound"], "direct");
-        assert_eq!(guard["rules"][0]["inbound"][0], "app-tun");
-        assert_eq!(guard["rules"][1]["invert"], true);
-        let patterns = guard["rules"][1]["process_path_regex"].as_array().unwrap();
-        let allowed = |path: &str| {
-            patterns.iter().any(|p| {
-                regex::Regex::new(p.as_str().unwrap())
-                    .unwrap()
-                    .is_match(path)
-            })
-        };
-        for path in [
-            r"C:\Apps\Chrome.exe",
-            r"C:\Work\tool.exe",
-            "selected.exe",
-            "blocked.exe",
-        ] {
-            assert!(allowed(path), "{path}");
-        }
-        for path in [
-            "",
-            r"D:\Work\tool.exe",
-            r"D:\nodejs22\node.exe",
-            "updater.exe",
-            "manual.exe",
-            "otherchrome.exe",
-        ] {
-            assert!(!allowed(path), "{path}");
-        }
-        let dns = &cfg["dns"]["rules"];
-        assert_eq!(dns[0]["server"], "codex-office-dns");
-        assert_eq!(dns[1]["server"], "codex-isp-dns");
-        assert_eq!(dns[2], json!({"inbound":["app-tun"],"server":"local"}));
-        assert_eq!(dns[3]["server"], "remote");
-    }
-
-    #[test]
-    fn skydive_follows_the_package_and_extra_aliases_are_subscription_only() {
-        let installed = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.8310.0_x64__2p2nqsd0c76g0\app\resources\skydive\Skydive.exe";
-        let alias = r"C:\Users\test\AppData\Local\Microsoft\WindowsApps\openai-skydive-taskbar.exe";
-        for subscription in [true, false] {
-            let mut cfg = json!({"dns":{"servers":[{"type":"https","detour":"proxy"}],"rules":[]},
-                "outbounds":[], "route":{"rules":[]}});
-            install_codex_rules(&mut cfg, "work.example.invalid", subscription).unwrap();
-            let rules = cfg["route"]["rules"].as_array().unwrap();
-            let public = rules
-                .iter()
-                .find(|r| {
-                    r["process_path_regex"][0] == CODEX_EXE
-                        && r.get("ip_is_private").is_none()
-                        && r.get("outbound").is_some()
-                })
-                .unwrap();
-            let paths = &public["process_path_regex"];
-            let re = regex::RegexSet::new(
-                paths
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.as_str().unwrap()),
-            )
-            .unwrap();
-            assert!(re.is_match(installed));
-            assert_eq!(
-                public["outbound"],
-                if subscription { "isp" } else { "proxy" }
-            );
-            assert_eq!(re.is_match(alias), subscription);
-            assert_eq!(re.is_match("Skydive.exe"), subscription);
-            assert_eq!(
-                re.is_match(r"D:\Codex\resources\skydive\SKYDIVE.EXE"),
-                subscription
-            );
-            assert!(!re.is_match(r"D:\other\Skydive.exe"));
-            assert!(!re.is_match(r"D:\other\MySkydive.exe"));
-            assert!(rules
-                .iter()
-                .filter(|r| r["process_path_regex"][0] == CODEX_EXE)
-                .all(|r| r["process_path_regex"] == *paths));
-        }
-    }
-
-    #[test]
-    fn codex_priority_wins_over_normal_direct_and_isp_domains() {
-        let mut cfg = json!({"dns":{"servers":[
-            {"type":"https","tag":"remote","detour":"proxy","server":"dns.example.invalid"}
-        ],"rules":[{"domain_keyword":["chatgpt.com"],"server":"remote"}]},"outbounds":[],
-            "route":{"rules":[{"inbound":["normal"],"outbound":"direct"}]}});
-        let mut api = cfg.clone();
-        install_codex_rules(&mut api, "work.example.invalid", false).unwrap();
-        assert_eq!(api["dns"]["rules"][0]["server"], "codex-office-dns");
-        assert_eq!(api["dns"]["servers"][1]["detour"], "isp");
-        assert_eq!(api["dns"]["rules"][1]["server"], "codex-isp-dns");
-        assert_eq!(api["route"]["rules"][3]["outbound"], "codex-office");
-        for index in [4, 5] {
-            assert_eq!(api["route"]["rules"][index]["outbound"], "proxy");
-        }
-        assert_eq!(api["route"]["rules"][8]["outbound"], "isp");
-        assert_eq!(api["route"]["rules"][11]["outbound"], "isp");
-        install_codex_rules(&mut cfg, "work.example.invalid", true).unwrap();
-        let rules = &cfg["route"]["rules"];
-        assert_eq!(rules[0]["action"], "hijack-dns");
-        assert_eq!(rules[1]["ip_is_private"], true);
-        assert_eq!(rules[2]["action"], "reject");
-        assert_eq!(rules[3]["outbound"], "codex-office");
-        assert_eq!(rules[4]["outbound"], "isp");
-        assert_eq!(rules[6]["action"], "sniff");
-        assert_eq!(rules[7]["action"], "reject");
-        assert_eq!(rules[8]["domain_suffix"], json!(ISP_WEB_DOMAINS));
-        assert_eq!(rules[8]["outbound"], "isp");
-        assert_eq!(rules[9]["ip_is_private"], true);
-        assert_eq!(rules[11]["inbound"], json!(["fixed"]));
-        assert_eq!(rules[11]["outbound"], "isp");
-        assert_eq!(rules[12]["outbound"], "direct");
-        let re = regex::RegexSet::new(
-            rules[4]["process_path_regex"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|r| r.as_str().unwrap()),
-        )
-        .unwrap();
-        assert!(re.is_match(r"C:\Program Files\WindowsApps\app\ChatGPT.exe"));
-        assert!(re.is_match(r"C:\tools\CoDeX.exe"));
-        assert!(!re.is_match(r"C:\tools\othercodex.exe"));
-        assert!(re.is_match(r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.0_x64__2p2nqsd0c76g0\app\resources\cua_node\bin\node.exe"));
-        assert!(re.is_match(r"D:\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1130-87-0_26.1130.87.0_x64__3k8sg7r9htsxt\dependencies\native\powershell\pwsh.exe"));
-        assert!(!re.is_match(r"C:\Program Files\PowerShell\7\pwsh.exe"));
-        assert!(!re.is_match(r"D:\nodejs22\node.exe"));
-        assert_eq!(cfg["dns"]["rules"][0]["server"], "codex-office-dns");
-        assert_eq!(cfg["dns"]["rules"][1]["server"], "codex-isp-dns");
-        assert_eq!(
-            cfg["dns"]["rules"][1]["domain_suffix"],
-            rules[8]["domain_suffix"]
-        );
-        assert_eq!(cfg["dns"]["servers"][0]["detour"], "proxy");
-        assert_eq!(cfg["dns"]["servers"][1]["detour"], "isp");
-        assert_eq!(cfg["dns"]["independent_cache"], true);
-    }
-
-    #[test]
     #[ignore = "opt-in OC handshake through isolated listeners, no system changes or HTTP requests"]
     fn local_office_routing() -> Result<(), String> {
         use std::{
@@ -2020,8 +1721,10 @@ mod tests {
             .to_string();
         let exe = storage::exe(&dir);
         let (source, mut plan) = storage::load(&dir)?;
-        for subscription in [true, false] {
-            set_codex_mode(&mut plan, subscription);
+        for link in [Link::Isp, Link::Normal] {
+            if plan.switch_enabled() {
+                change_link(&mut plan, link)?;
+            }
             plan.system_proxy = true;
             plan.clear_proxy = false;
             let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2045,6 +1748,7 @@ mod tests {
             let end = start + 1 + rules[start + 1..].iter().take_while(|r| oc(r)).count();
             rules.truncate(end);
             rules.push(json!({"network":"tcp","action":"reject"}));
+            rules[start] = json!({"domain":[host],"action":"resolve","server":"oc-local"});
             cfg["route"] = json!({"auto_detect_interface":true,"rules":rules});
             cfg["outbounds"]
                 .as_array_mut()
@@ -2055,7 +1759,7 @@ mod tests {
                 .as_array_mut()
                 .unwrap()
                 .retain(|i| i["type"] == "mixed");
-            if !subscription {
+            if link == Link::Normal {
                 cfg["inbounds"][0]["tag"] = json!("app-tun");
             }
             drop((a, b));
@@ -2099,569 +1803,6 @@ mod tests {
         runtime::test_udp_relay(&storage::exe(&dir), udp_reentry_guard())
     }
 
-    #[test]
-    #[ignore = "uses the installed pinned core with loopback-only mock outbounds"]
-    fn local_codex_hostname_routing() -> Result<(), String> {
-        for subscription in [true, false] {
-            for role in ["unlisted", "desktop", "browser"] {
-                mock_codex_routes(subscription, role)?;
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "local saved split rules against loopback outbounds, no adapter changes"]
-    fn local_browser_policy() -> Result<(), String> {
-        for subscription in [true, false] {
-            mock_codex_routes(subscription, "configured")?;
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "pinned core, real saved policy, loopback only, no download or adapter"]
-    fn local_steam_policy() -> Result<(), String> {
-        mock_codex_routes(true, "steam")?;
-        mock_codex_routes(false, "steam-global")?;
-        mock_codex_routes(false, "steam-direct")
-    }
-
-    fn mock_codex_routes(subscription: bool, role: &str) -> Result<(), String> {
-        use std::io::{BufRead, BufReader, Write};
-        use std::net::{TcpListener, TcpStream};
-        use std::time::Instant;
-        let dir = PathBuf::from(std::env::var_os("NETDOCK_CHECK_DIR").ok_or("missing data root")?);
-        let exe = storage::exe(&dir);
-        let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
-        let (normal, tun, isp, other) = (bind(), bind(), bind(), bind());
-        let (proxy, office) = (bind(), bind());
-        let port = |s: &TcpListener| s.local_addr().unwrap().port();
-        let ports = [port(&normal), port(&tun)];
-        // Reproduce all managed inbound tags without creating an adapter. No
-        // outbound can leave localhost, even on an unexpected routing result.
-        let mut cfg = json!({
-            "inbounds":[
-                {"type":"mixed","tag":"normal","listen":"127.0.0.1","listen_port":ports[0]},
-                {"type":"mixed","tag":"wininet","listen":system::MANAGED_IP,"listen_port":ports[0]},
-                {"type":"mixed","tag":"app-tun","listen":"127.0.0.1","listen_port":ports[1]}
-            ],
-            "outbounds":[
-                {"type":"http","tag":ISP_CHAIN,"server":"127.0.0.1","server_port":port(&isp)},
-                isp_selector(false),
-                {"type":"http","tag":"direct","server":"127.0.0.1","server_port":port(&other)},
-                {"type":"http","tag":"test-node","server":"127.0.0.1","server_port":port(&proxy)},
-                {"type":"selector","tag":"proxy","outbounds":["test-node"],"default":"test-node"}
-            ],
-            "dns":{"servers":[{"tag":"remote","type":"https","server":"127.0.0.1","detour":"proxy"},
-                {"tag":"local","type":"https","server":"127.0.0.1"}],"rules":[]},
-            "route":{"rules":[
-                {"domain_suffix":["cn"],"outbound":"direct"},
-                {"inbound":["normal","app-tun","wininet"],"outbound":"proxy"}
-            ]}
-        });
-        install_codex_rules(&mut cfg, "office.example.invalid", subscription)?;
-        let desktop = role == "desktop";
-        let client = std::env::current_exe().unwrap();
-        let matcher = format!("(?i)^{}$", regex::escape(&client.to_string_lossy()));
-        restrict_tun(
-            &mut cfg,
-            &[],
-            if role == "browser" {
-                &matcher
-            } else {
-                import::BROWSERS
-            },
-        )?;
-        if desktop {
-            for rule in cfg["route"]["rules"].as_array_mut().unwrap() {
-                if rule["process_path_regex"][0] == CODEX_EXE {
-                    rule["process_path_regex"] = json!([matcher]);
-                }
-            }
-        }
-        let office_out = cfg["outbounds"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|out| out["tag"] == "codex-office")
-            .unwrap();
-        *office_out = json!({"type":"http","tag":"codex-office","server":"127.0.0.1","server_port":port(&office)});
-        let mut live_plan = None;
-        let steam_client = role.starts_with("steam");
-        if role == "configured" || steam_client {
-            let (source, mut plan) = storage::load(&dir)?;
-            set_codex_mode(&mut plan, subscription);
-            plan.system_proxy = true;
-            plan.clear_proxy = false;
-            if steam_client {
-                plan.route_mode = role.strip_prefix("steam-").unwrap_or("rule").into();
-            }
-            plan.domains.push(super::super::DomainRule {
-                kind: "suffix".into(),
-                suffix: "member.example.invalid".into(),
-                target: "isp".into(),
-                enabled: true,
-            });
-            if role == "configured" && std::env::var_os("NETDOCK_CHECK_BILIBILI").is_some() {
-                let bili = plan
-                    .domains
-                    .iter_mut()
-                    .find(|d| d.suffix.contains("bilibili"))
-                    .ok_or("missing site fixture")?;
-                bili.enabled = true;
-            }
-            let mut compiled = compile(&source, &plan)?;
-            fallback::check(&exe, &compiled, &plan)?;
-            cfg["outbounds"].as_array_mut().unwrap().extend([
-                json!({"type":"http","tag":"normal-direct","server":"127.0.0.1","server_port":port(&other)}),
-                compiled["outbounds"].as_array().unwrap().iter().find(|o|o["tag"]=="nd-provider").unwrap().clone()
-            ]);
-            live_plan = Some((source, plan));
-            // Retain imported SRS predicates and priority. Remove network resolution
-            // and use only mock transports, including the office gateway.
-            let rules = compiled["route"]["rules"].as_array_mut().unwrap();
-            rules.retain(|r| r["action"] != "resolve");
-            for r in rules {
-                if r["outbound"].as_str().is_some_and(|s| s.starts_with("oc-")) {
-                    r["outbound"] = json!("codex-office");
-                } else if r["outbound"] == "codex-office" {
-                    r["domain"] = json!(["office.example.invalid"]);
-                }
-            }
-            let raw = compiled["route"].to_string().replace(
-                &json!(if steam_client {
-                    steam::CLIENT
-                } else {
-                    import::BROWSERS
-                })
-                .to_string(),
-                &json!(matcher).to_string(),
-            );
-            cfg["route"] = serde_json::from_str(&raw).unwrap();
-            cfg["route"]
-                .as_object_mut()
-                .unwrap()
-                .remove("default_domain_resolver");
-            cfg["route"]
-                .as_object_mut()
-                .unwrap()
-                .remove("auto_detect_interface");
-        }
-        let mut original = cfg.clone();
-        let session = runtime::live::Session::prepare(&dir, &mut cfg)?;
-        runtime::check(&exe, &cfg)?;
-        drop((normal, tun));
-        let mut core = runtime::start(&exe, &cfg, false, ports)?;
-        for server in [&isp, &other, &proxy, &office] {
-            server.set_nonblocking(true).unwrap();
-        }
-        let check_port =
-            |inlet, host: &str, remote_port: u16, sniff: bool, expected: &TcpListener| {
-                let mut socket = if inlet == 0 {
-                    TcpStream::connect((system::MANAGED_IP, ports[0]))
-                } else {
-                    TcpStream::connect(("127.0.0.1", inlet))
-                }
-                .unwrap();
-                let dest = if sniff {
-                    format!("192.0.2.10:{remote_port}")
-                } else {
-                    format!("{host}:{remote_port}")
-                };
-                write!(socket, "CONNECT {dest} HTTP/1.1\r\nHost: {dest}\r\n\r\n").unwrap();
-                if sniff && remote_port != 80 {
-                    // Generate a real SNI ClientHello in memory, never contact the site.
-                    let mut hello = std::io::Cursor::new(Vec::new());
-                    let _ = native_tls::TlsConnector::new()
-                        .unwrap()
-                        .connect(host, &mut hello);
-                    assert_eq!(hello.get_ref().first(), Some(&22));
-                    socket.write_all(hello.get_ref()).unwrap();
-                } else if sniff {
-                    write!(socket, "GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
-                }
-                let deadline = Instant::now() + Duration::from_secs(3);
-                loop {
-                    for listener in [&isp, &other, &proxy, &office] {
-                        if let Ok((peer, _)) = listener.accept() {
-                            // Windows can inherit the listener's nonblocking mode.
-                            // Wait for the CONNECT line even if accept won the race.
-                            peer.set_nonblocking(false).unwrap();
-                            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                            let mut line = String::new();
-                            BufReader::new(peer).read_line(&mut line).unwrap();
-                            assert!(line.starts_with("CONNECT "));
-                            let name = |l: &TcpListener| {
-                                if port(l) == port(&isp) {
-                                    "ISP"
-                                } else if port(l) == port(&proxy) {
-                                    "Proxy"
-                                } else if port(l) == port(&other) {
-                                    "Direct"
-                                } else {
-                                    "Office"
-                                }
-                            };
-                            assert_eq!(
-                                name(listener),
-                                name(expected),
-                                "unexpected exit for {host} on {inlet} in {role}"
-                            );
-                            return;
-                        }
-                    }
-                    assert!(Instant::now() < deadline, "no mock connection for {host}");
-                    thread::sleep(Duration::from_millis(20));
-                }
-            };
-        let check = |inlet, host: &str, sniff: bool, expected: &TcpListener| {
-            check_port(inlet, host, if sniff { 80 } else { 443 }, sniff, expected)
-        };
-        if steam_client {
-            for inlet in [ports[0], 0, ports[1]] {
-                let web = if inlet == ports[0] && role == "steam-direct" {
-                    &other
-                } else {
-                    &proxy
-                };
-                for host in [
-                    "store.steampowered.com",
-                    "steamcommunity.com",
-                    "login.steampowered.com",
-                    "api.steampowered.com",
-                ] {
-                    check(inlet, host, false, web);
-                }
-                check(inlet, "steamcommunity.com", true, web);
-                check_port(inlet, "store.steampowered.com", 443, true, web);
-                check_port(inlet, "cmp2-hkg1.steamserver.net", 27024, false, web);
-                check_port(inlet, "cmp2-hkg1.steamserver.net", 27024, true, web);
-                for host in [
-                    "cache2-tpe-twds.steamcontent.com",
-                    "alibaba.cdn.steampipe.steamcontent.com",
-                    "dl.steam.clngaa.com",
-                    "st.dl.eccdnx.com",
-                    "xz.pphimalayanrt.com",
-                    "steampipe.akamaized.net",
-                    "client-update.fastly.steamstatic.com",
-                    "cdn.steamusercontent.com",
-                    "new-cdn.invalid",
-                    "store.steampowered.com.evil.invalid",
-                    "other.steampowered.com",
-                    "192.0.2.20",
-                    "[2001:db8::1]",
-                ] {
-                    check(inlet, host, false, &other);
-                }
-                check(inlet, "cache1-tpe-twds.steamcontent.com", true, &other);
-                check_port(inlet, "dl.steam.clngaa.com", 443, true, &other);
-                check_port(inlet, "new-mirror.invalid", 443, true, &other);
-                check(inlet, "unknown.example.invalid", true, &other);
-                check_port(inlet, "192.0.2.30", 27024, false, &other);
-            }
-            if role == "steam" {
-                if let Ok(hosts) = std::env::var("NETDOCK_STEAM_DOWNLOAD_HOSTS") {
-                    for host in hosts.split(',') {
-                        assert!(host
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')));
-                        check(ports[0], host, false, &other);
-                        check_port(ports[1], host, 443, true, &other);
-                    }
-                    println!(
-                        "Steam download hosts via CONNECT and SNI: {}",
-                        hosts.split(',').count()
-                    );
-                }
-            }
-            return core.stop();
-        }
-        let public = if subscription || !desktop {
-            &isp
-        } else {
-            &proxy
-        };
-        let ordinary = if desktop { public } else { &proxy };
-        let unrelated = if role == "unlisted" { &other } else { ordinary };
-        check(ports[0], "office.example.invalid", false, &office);
-        check(ports[0], "api.openai.com", false, public);
-        check(ports[0], "chatgpt.com", false, public);
-        if role != "configured" {
-            check(ports[0], "notopenai.com", false, ordinary);
-        }
-        check(ports[0], "www.google.com", false, ordinary);
-        let web = if role == "unlisted" { &other } else { public };
-        check(ports[1], "chatgpt.com", true, web);
-        check(ports[1], "chatgpt.com", false, web);
-        if role != "configured" {
-            check(ports[1], "chatgpt.com.example.invalid", true, unrelated);
-        }
-        check(ports[1], "www.google.com", true, unrelated);
-        for host in ["chatgpt.com", "gemini.google.com", "tw.manhuagui.com"] {
-            check(0, host, false, web);
-            check(ports[1], host, true, web);
-        }
-        check(0, "www.google.com", false, unrelated);
-        if role == "configured" {
-            check(ports[0], "cache1-sgp1.steamcontent.com", false, &other);
-            check(0, "client-update.akamai.steamstatic.com", false, &other);
-            check(0, "www.baidu.com", false, &other);
-            check(ports[1], "www.baidu.com", true, &other);
-            check(0, "member.example.invalid", false, &isp);
-            check(ports[1], "www.member.example.invalid", true, &isp);
-            let (source, mut plan) = live_plan.unwrap();
-            if std::env::var_os("NETDOCK_CHECK_BILIBILI").is_some() {
-                for host in [
-                    "www.bilibili.com",
-                    "api.bilibili.com",
-                    "i0.hdslb.com",
-                    "upos-sz.bilivideo.com",
-                    "api.biliapi.net",
-                    "b23.tv",
-                ] {
-                    check(ports[0], host, false, &proxy);
-                    check(0, host, false, &proxy);
-                    check_port(ports[1], host, 443, true, &proxy);
-                }
-            }
-            let mut apply = |plan: &Plan| -> Result<(), String> {
-                let next = compile(&source, plan)?;
-                session.update(&mut original, &next, || Ok(()))?;
-                thread::sleep(Duration::from_millis(250));
-                assert!(core.alive());
-                Ok(())
-            };
-            plan.route_mode = "global".into();
-            apply(&plan)?;
-            check(ports[0], "www.baidu.com", false, &proxy);
-            check(0, "www.baidu.com", false, &other);
-            plan.route_mode = "direct".into();
-            apply(&plan)?;
-            check(ports[0], "www.google.com", false, &other);
-            check(0, "www.google.com", false, &proxy);
-            plan.route_mode = "rule".into();
-            apply(&plan)?;
-            check(ports[0], "www.baidu.com", false, &other);
-            // Same worker, real pinned core, fake outbounds only. A disabled
-            // priority must reveal the original domestic direct policy.
-            plan.domains
-                .retain(|d| d.suffix == "member.example.invalid");
-            plan.domains.insert(
-                0,
-                super::super::DomainRule {
-                    kind: "keyword".into(),
-                    suffix: "bilibili.com".into(),
-                    target: "normal".into(),
-                    enabled: true,
-                },
-            );
-            apply(&plan)?;
-            for inlet in [ports[0], 0, ports[1]] {
-                check(inlet, "www.bilibili.com", inlet == ports[1], &proxy);
-            }
-            plan.domains[0].enabled = false;
-            apply(&plan)?;
-            check(0, "www.bilibili.com", false, &other);
-            check(0, "member.example.invalid", false, &isp);
-            plan.domains[0].enabled = true;
-            plan.domains.insert(
-                0,
-                super::super::DomainRule {
-                    kind: "full".into(),
-                    suffix: "www.bilibili.com".into(),
-                    target: "direct".into(),
-                    enabled: true,
-                },
-            );
-            apply(&plan)?;
-            check(0, "www.bilibili.com", false, &other);
-            check(0, "api.bilibili.com", false, &proxy);
-            plan.domains.swap(0, 1);
-            apply(&plan)?;
-            check_port(ports[1], "www.bilibili.com", 443, true, &proxy);
-            let base = plan.base_rules.as_mut().unwrap();
-            for row in base
-                .iter_mut()
-                .filter(|r| r.kind == "set" && r.value == "geosite-cn")
-            {
-                row.target = "normal".into();
-            }
-            apply(&plan)?;
-            check(0, "www.baidu.com", false, &proxy);
-            plan.apps.push(super::super::AppRule {
-                enabled: true,
-                path: client.to_string_lossy().into_owned(),
-                target: "direct".into(),
-            });
-            apply(&plan)?;
-            check(ports[0], "www.google.com", false, &other);
-            plan.apps.last_mut().unwrap().enabled = false;
-            apply(&plan)?;
-            check(ports[0], "www.google.com", false, &proxy);
-        } else {
-            check(
-                0,
-                "www.example.cn",
-                false,
-                if desktop { public } else { &other },
-            );
-        }
-        check(0, "office.example.invalid", false, &office);
-        if subscription && (desktop || role == "browser") {
-            let temp =
-                std::env::temp_dir().join(format!("netdock-bypass-{}", uuid::Uuid::new_v4()));
-            let mut state = State {
-                source: Some(import::tests::profile()),
-                active: Some(Active {
-                    landing_ip: None,
-                    id: uuid::Uuid::new_v4(),
-                    watch: Some(tun::Watch::default()),
-                    sample: Default::default(),
-                    running: core,
-                    rules: session,
-                    ipv6: None,
-                    plan: Plan::default(),
-                    config: original.clone(),
-                }),
-                ..Default::default()
-            };
-            let on = Plan {
-                isp_bypass: true,
-                ..Default::default()
-            };
-            // A failed save must also undo the live selector change.
-            fs::write(&temp, b"not a directory").unwrap();
-            assert!(state.edit_live(&temp, "ispBypass", on.clone()).is_err());
-            fs::remove_file(&temp).unwrap();
-            check(ports[1], "chatgpt.com", true, &isp);
-            state.edit_live(&temp, "ispBypass", on)?;
-            check(ports[1], "chatgpt.com", true, &proxy);
-            check(
-                0,
-                "www.example.cn",
-                false,
-                if desktop { &proxy } else { &other },
-            );
-            check(0, "office.example.invalid", false, &office);
-            state.edit_live(&temp, "ispBypass", Plan::default())?;
-            check(ports[1], "chatgpt.com", true, &isp);
-            let active = state.active.as_mut().unwrap();
-            assert!(active.config == original && !active.plan.isp_bypass);
-            fs::remove_file(temp.join(storage::PLAN)).unwrap();
-            fs::remove_dir(temp).unwrap();
-            return active.running.stop();
-        }
-        core.stop()
-    }
-
-    #[test]
-    #[ignore = "current local configuration; isolated loopback ports only, test process replaces the target matcher"]
-    fn local_codex_proxy_check() -> Result<(), String> {
-        isolated_codex_check(false, true)
-    }
-
-    #[test]
-    #[ignore = "isolated domain fallback using Cloudflare Trace instead of an account endpoint"]
-    fn local_codex_domain_check() -> Result<(), String> {
-        isolated_codex_check(true, true)
-    }
-
-    #[test]
-    #[ignore = "validate company mode on the saved network with isolated listeners"]
-    fn local_api_browser_check() -> Result<(), String> {
-        isolated_codex_check(true, false)
-    }
-
-    fn isolated_codex_check(domain: bool, subscription: bool) -> Result<(), String> {
-        isolated_codex_order(domain, subscription, false)
-    }
-
-    #[test]
-    #[ignore = "probe the priority route before the dedicated port on a fresh chain"]
-    fn local_api_browser_first() -> Result<(), String> {
-        isolated_codex_order(true, false, true)
-    }
-
-    fn isolated_codex_order(
-        domain: bool,
-        subscription: bool,
-        browser_first: bool,
-    ) -> Result<(), String> {
-        let dir = PathBuf::from(std::env::var_os("NETDOCK_CHECK_DIR").ok_or("missing data root")?);
-        let (source, mut plan) = storage::load(&dir)?;
-        set_codex_mode(&mut plan, subscription);
-        let exe = storage::exe(&dir);
-        for mode in ["rule", "global", "direct"] {
-            plan.route_mode = mode.into();
-            runtime::check(&exe, &compile(&source, &plan)?)?;
-        }
-        // No system changes, no real client or sign-in. Exercise the exact priority
-        // policy with a test HTTPS client, even in global direct mode.
-        let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        plan.port = a.local_addr().unwrap().port();
-        plan.isp_port = b.local_addr().unwrap().port();
-        plan.tun = false;
-        let mut cfg = import::compile(&source, &plan)?;
-        install_codex_rules(&mut cfg, "test.invalid", subscription)?;
-        for r in cfg["route"]["rules"].as_array_mut().unwrap().iter_mut() {
-            if domain && r["domain_suffix"] == json!(ISP_WEB_DOMAINS) {
-                r["domain_suffix"] = json!(["cloudflare.com"]);
-            } else if !domain && r["process_path_regex"][0] == CODEX_EXE {
-                r["process_path_regex"][0] = json!(r"(?i)(^|\\)curl\.exe$");
-            }
-        }
-        runtime::check(&exe, &cfg)?;
-        drop((a, b));
-        let mut active = Active {
-            landing_ip: source.landing_ip(&cfg),
-            id: uuid::Uuid::new_v4(),
-            watch: Some(tun::Watch::default()),
-            ipv6: None,
-            sample: Default::default(),
-            running: runtime::start(&exe, &cfg, false, [plan.port, plan.isp_port])?,
-            rules: Default::default(),
-            plan,
-            config: cfg,
-        };
-        thread::sleep(Duration::from_secs(4));
-        let fixed = route(&mut active).ok_or("no ISP reference")?;
-        let ordinary = CodexRoute {
-            port: active.plan.port,
-            ..fixed
-        };
-        println!(
-            "Isolated listeners: normal={} fixed={}",
-            ordinary.port, fixed.port
-        );
-        // A missing trace may be transient. Never accept a different IP or
-        // region on the strength of a subsequent successful request.
-        let check = |route: CodexRoute| {
-            let mut sample = system::trace(route.port);
-            if sample.is_none() {
-                println!("Trace unavailable on port {}, retrying once", route.port);
-                sample = system::trace(route.port);
-            }
-            match sample {
-                Some((ip, true)) if ip == route.ip => "match",
-                Some(_) => "wrong exit",
-                None => "unavailable",
-            }
-        };
-        let (fixed_ok, ordinary_ok) = if browser_first {
-            let priority = check(ordinary);
-            (check(fixed), priority)
-        } else {
-            (check(fixed), check(ordinary))
-        };
-        active.running.stop()?;
-        assert!(
-            fixed_ok == "match" && ordinary_ok == "match",
-            "JP checks: dedicated={fixed_ok}, priority={ordinary_ok}"
-        );
-        Ok(())
-    }
     #[test]
     fn auto_connect_resumes_unconfirmed_isp_pool_without_granting_manual_consent() {
         let cfg = json!({"outbounds":[
@@ -2787,9 +1928,8 @@ mod tests {
         .collect();
         system::normalize(&mut plan)?;
         assert_eq!(plan.domains[0].suffix, "sample.example.com");
-        // Exercise general TUN on/off independently of the saved provider.
-        plan.codex_api = false;
-        plan.codex_isp = false;
+        // Exercise modes with a fresh, empty policy.
+        plan.routing = Some(Default::default());
         for mode in ["rule", "global", "direct"] {
             for tun in [false, true] {
                 plan.route_mode = mode.into();

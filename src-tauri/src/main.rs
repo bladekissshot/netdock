@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+#[cfg(any(windows, target_os = "macos"))]
+mod api;
 mod bindings;
 mod codex;
 #[cfg(target_os = "macos")]
@@ -25,6 +27,56 @@ async fn network_snapshot(
 ) -> Result<NetworkSnapshot, &'static str> {
     let mut sampler = sampler.lock().map_err(|_| "网络采样不可用")?;
     sampler.snapshot()
+}
+
+#[tauri::command]
+async fn traffic_stats(app: AppHandle, days: u8) -> Result<serde_json::Value, String> {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        if tauri::is_dev() {
+            return Err("请使用桌面版查看统计".into());
+        }
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
+            let root = app
+                .path()
+                .app_local_data_dir()
+                .map_err(|_| "数据目录不可用")?;
+            let mut v = singbox::usage::read(&root, days, "all", "stats", None)?;
+            v["collector"] = singbox::usage_status(&app);
+            Ok(v)
+        })
+        .await
+        .map_err(|_| "读取流量统计失败")?
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Err("此平台暂不可用".into())
+}
+
+#[tauri::command]
+async fn clear_traffic(app: AppHandle) -> Result<(), String> {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        if tauri::is_dev() {
+            return Err("请使用桌面版管理统计".into());
+        }
+        tauri::async_runtime::spawn_blocking(move || singbox::clear_usage(&app))
+            .await
+            .map_err(|_| "未能清空统计")?
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Err("此平台暂不可用".into())
+}
+
+#[derive(Default)]
+struct Events(Mutex<Vec<serde_json::Value>>);
+
+#[tauri::command]
+fn sync_events(events: State<'_, Events>, entries: Vec<serde_json::Value>) {
+    if entries.len() <= 200 && entries.iter().all(|e| e.to_string().len() <= 2048) {
+        if let Ok(mut old) = events.0.lock() {
+            *old = entries;
+        }
+    }
 }
 
 struct BindingAccess(Mutex<()>);
@@ -176,6 +228,8 @@ fn request_exit(app: &AppHandle) {
         {
             Ok(()) => {
                 state.finished.store(true, SeqCst);
+                #[cfg(any(windows, target_os = "macos"))]
+                api::cleanup(&app);
                 app.exit(0);
             }
             Err(_) => {
@@ -187,6 +241,8 @@ fn request_exit(app: &AppHandle) {
 }
 
 fn main() {
+    #[cfg(any(windows, target_os = "macos"))]
+    api::dispatch();
     #[cfg(target_os = "macos")]
     macos::worker();
     #[cfg(windows)]
@@ -201,11 +257,24 @@ fn main() {
         }))
         .manage(Mutex::new(NetworkSampler::default()))
         .manage(BindingAccess(Mutex::new(())))
+        .manage(Events::default())
         .manage(oc::Controller::default())
         .manage(singbox::Controller::default())
         .manage(codex::Controller::default())
         .setup(|app| {
+            #[cfg(windows)]
+            app.manage(singbox::LinkClient {
+                busy: codex::busy,
+                cancelled: codex::cancelled,
+                protected: || !codex::in_company_mode(),
+            });
             singbox::monitor(app.handle().clone());
+            #[cfg(any(windows, target_os = "macos"))]
+            if !tauri::is_dev() {
+                let api_ready = api::start(app.handle()).is_ok();
+                app.manage(api::Availability(api_ready));
+                singbox::monitor_usage(app.handle().clone());
+            }
             let show = MenuItem::with_id(app, "show", "显示 NetDock", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出并断开托管连接", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
@@ -239,6 +308,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             migrate_config,
             network_snapshot,
+            traffic_stats,
+            clear_traffic,
+            sync_events,
             codex_manage,
             singbox,
             singbox_app_file,

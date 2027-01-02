@@ -159,8 +159,11 @@ pub fn prepare(
     import::refresh_catalog(&mut source)?;
     import::materialize(&source, &mut plan)?;
     plan.accept_insecure = false;
-    plan.codex_isp = false;
-    plan.codex_api = false;
+    plan.legacy_isp = false;
+    plan.legacy_api = false;
+    plan.routing
+        .get_or_insert_with(Default::default)
+        .allow_switch = false;
     let mut note = summary(&source, &plan);
     changes.json(dir.join("startup.json"), &json!({"autoConnect":false}))?;
     if mac {
@@ -170,13 +173,9 @@ pub fn prepare(
         plan.system_proxy = false;
         plan.clear_proxy = false;
         plan.apps.clear();
+        plan.clear_platform_rules();
         plan.bypass = None;
-        let mut cfg = import::compile(&source, &plan)?;
-        let priority = super::web::pinned(&mut cfg)?;
-        cfg["route"]["rules"]
-            .as_array_mut()
-            .ok_or(INVALID)?
-            .splice(0..0, priority);
+        let cfg = import::compile(&source, &plan)?;
         changes.json(dir.join("config.json"), &cfg)?;
         note.push_str(
             "\n生成 macOS 双入口配置，跳过 Windows 进程规则，关闭自动连接、系统代理和 TUN。",
@@ -245,7 +244,7 @@ mod tests {
         let plan = Plan {
             tun: true,
             system_proxy: true,
-            codex_api: true,
+            legacy_api: true,
             accept_insecure: true,
             ..Default::default()
         };
@@ -280,7 +279,7 @@ mod tests {
         assert!(e.is_empty());
         changes.commit(|| Ok(())).unwrap();
         let (s, p) = super::super::storage::load(&to).unwrap();
-        assert!(!p.tun && !p.system_proxy && !p.codex_api && !p.accept_insecure);
+        assert!(!p.tun && !p.system_proxy && !p.legacy_api && !p.accept_insecure);
         assert_eq!(
             s.template["route"]["rule_set"][0]["path"],
             json!(to.join("assets").join(name))

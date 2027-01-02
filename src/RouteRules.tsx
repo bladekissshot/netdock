@@ -1,7 +1,10 @@
+import { PolicyDialog } from './PolicyDialog'
+import { describe, exitNames, matchesPolicy, resolvedTarget, type PolicyRule, type PolicyTarget, type Routing } from './routing'
 import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, Check, ChevronLeft, ChevronRight, LockKeyhole, Maximize2, Minimize2, Pencil, Plus, RotateCcw, Search, Trash2, X } from 'lucide-react'
 import type { ArchiveRule, BaseRule, Catalog, DomainRule, Plan, Target } from './singbox'
 import './routes.css'
+import { matchesHit, type RuleFocus } from './topology'
 
 const labels: Record<DomainRule['kind'], string> = {
   suffix: '域名及子域名', full: '完整域名', keyword: '域名关键词', ip: 'IP / CIDR', regex: '域名正则',
@@ -33,33 +36,32 @@ function parse(raw: string, kind: DomainRule['kind']): Pick<DomainRule,'suffix'|
   return { suffix, kind }
 }
 
-export function RuleDialog({ initial, accept, close, imported, ispSite }: {
-  initial?: DomainRule; accept: (rules: DomainRule[]) => void; close: () => void; imported?: boolean; ispSite?:boolean
+function RuleDialog({ initial, accept, close, imported }: {
+  initial?: DomainRule; accept: (rules: DomainRule[]) => void; close: () => void; imported?: boolean
 }) {
   const ref = useRef<HTMLDialogElement>(null)
   const [kind, setKind] = useState<DomainRule['kind']>(initial?.kind ?? 'suffix')
-  const [target, setTarget] = useState<Target>(initial?.target ?? (ispSite ? 'isp' : 'normal'))
+  const [target, setTarget] = useState<Target>(initial?.target ?? 'normal')
   const [text, setText] = useState(initial?.suffix ?? '')
   const [error, setError] = useState('')
   useEffect(() => { const el = ref.current!; el.showModal(); return () => el.close() }, [])
   return <dialog ref={ref} className="sb-dialog sb-rule-form" aria-labelledby="sb-rule-heading" onCancel={close}>
-    <h2 id="sb-rule-heading">{ispSite ? '添加固定 ISP 网站' : initial ? '编辑路由规则' : '添加路由规则'}</h2>
+    <h2 id="sb-rule-heading">{initial ? '编辑路由规则' : '添加路由规则'}</h2>
     <form onSubmit={event => {
       event.preventDefault()
       try {
         const rules = text.split(/\r?\n/).filter(s => s.trim()).map(line =>
           ({ ...parse(line, kind), target, enabled: initial?.enabled ?? true }))
         if (!rules.length) throw new Error('请填写匹配内容')
-        if (ispSite && rules.some(r=>r.kind!=='full' && r.kind!=='suffix')) throw new Error('请填写网站域名')
         if (initial && rules.length !== 1) throw new Error('编辑时一次只能修改一条规则')
         accept(rules)
       } catch (e) { setError(e instanceof TypeError ? '网址格式不正确' : (e as Error).message) }
     }}>
       <div className="sb-rule-pair">
         <label>匹配方式<select disabled={imported} value={kind} onChange={e => setKind(e.target.value as DomainRule['kind'])}>
-          {Object.entries(labels).filter(([id])=>!ispSite || id==='full' || id==='suffix').map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          {Object.entries(labels).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
         </select></label>
-        <label>出口<select disabled={ispSite} value={target} onChange={e => setTarget(e.target.value as Target)}>
+        <label>出口<select value={target} onChange={e => setTarget(e.target.value as Target)}>
           {Object.entries(actions).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
         </select></label>
       </div>
@@ -77,17 +79,19 @@ export function RuleDialog({ initial, accept, close, imported, ispSite }: {
 }
 
 const typeNames: Record<string, string> = {
-  ...labels, suffix: '域名后缀', full: '完整域名', keyword: '关键词', ip: 'IP / 网段',
+  ...labels, policy:'组合规则', suffix: '域名后缀', full: '完整域名', keyword: '关键词', ip: 'IP / 网段',
   private: '私有地址', set: '规则集', fixed: '专用入口', udp: '协议与端口', app: '应用进程',
   legacy: '原始域名', tag: '入口标签', protocol: '协议', port: '端口',
 }
-const exits = { normal: 'Proxy', isp: 'ISP', direct: 'Direct', block: 'Block', custom: '自定义' }
-const kinds = ['normal','isp','direct','block','custom'] as const
-type Row = ArchiveRule & { source: 'base' | 'extra' | 'app' | 'history'; index: number }
+const exits = { ...exitNames, custom:'自定义' }
+const kinds = ['normal','isp','direct','oc','rules','block','custom'] as const
+type Row = Omit<ArchiveRule,'target'> & { target:keyof typeof exits; source: 'policy' | 'base' | 'extra' | 'app' | 'history'; index: number; policy?:PolicyRule }
 type Update = (change: Partial<Plan>) => void
 
 function ordered(plan: Plan, base: BaseRule[]): Row[] {
-  const list: Row[] = []
+  const list: Row[] = plan.routing.rules.map((p,index)=>({
+    source:'policy', index, kind:'policy', value:p.name, enabled:p.enabled, target:resolvedTarget(p,plan.routing),slot:-1,policy:p,
+  }))
   base.forEach((r,index) => {
     list.push({ ...r, index, source:'base', value:r.kind==='fixed' ? '127.0.0.1:' + plan.ispPort : r.value })
     if (r.kind !== 'fixed') return
@@ -113,6 +117,7 @@ function needle(s: string) {
 }
 function find(row: Row, query: string) {
   if (!query) return true
+  if(row.policy)return matchesPolicy(row.policy,query)
   const value=row.value.toLowerCase()
   if (value.includes(query) || typeNames[row.kind]?.toLowerCase().includes(query)) return true
   if (row.kind==='suffix') return query.endsWith('.'+value)
@@ -133,13 +138,28 @@ export function RuleSwitch({ enabled, label, toggle }: { enabled:boolean; label:
     title={enabled?'已启用，点击停用':'已停用，点击启用'} onClick={toggle}><span className="switch"/></button>
 }
 
-export function RouteRules({ plan,catalog,update,openApps,ispSites,status,error }: {
-  plan:Plan; catalog:Catalog; update:Update; openApps:()=>void; ispSites:string[]; status:string; error:string
+export function RouteRules({ plan,catalog,update,openApps,initialExit,updateRouting,status,error,initialFocus }: {
+  initialFocus?: RuleFocus
+  plan:Plan; catalog:Catalog; update:Update; openApps:()=>void; initialExit:string; updateRouting:(routing:Routing)=>void; status:string; error:string
 }) {
   const [edit,setEdit]=useState<Row|'new'>()
+  const [focus,setFocus]=useState(initialFocus)
+  const focusNote=useRef<HTMLDivElement>(null)
+  useEffect(()=>{focusNote.current?.scrollIntoView({block:'center'})},[])
   const [search,setSearch]=useState('')
   const [kind,setKind]=useState('')
-  const [exit,setExit]=useState('')
+  const [exit,setExit]=useState(initialExit)
+  const [policyEdit,setPolicyEdit]=useState<number>()
+  const policies=plan.routing.rules
+  function savePolicies(rules:PolicyRule[]){
+    setFocus(undefined)
+    updateRouting({...plan.routing,rules})
+  }
+  function movePolicy(i:number,delta:number){
+    const next=policies.slice()
+    next.splice(i+delta,0,...next.splice(i,1))
+    savePolicies(next)
+  }
   const [scheme,setScheme]=useState(-1)
   const [page,setPage]=useState(0)
   const [pageSize,setPageSize]=useState(50)
@@ -154,6 +174,7 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites,status,error 
   const list:Row[]=archive ? archive.rows.map((r,index)=>({...r,index,source:'history'})) : ordered(plan,base)
   const query=needle(search)
   const filtered=list.map((r,i)=>({r,n:i+1})).filter(({r})=>
+    (!focus || matchesHit(r,focus.rule)) &&
     (!kind || kind===r.kind || (kind==='disabled' && !r.enabled) || (kind==='extra' && r.source==='extra')) && find(r,query))
   const results=filtered.filter(({r})=>!exit || exit===r.target)
   const pages=Math.max(1,Math.ceil(results.length/pageSize))
@@ -171,10 +192,13 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites,status,error 
     return ()=>dialog.close()
   },[expanded])
   function clear(){
-    setSearch('');setKind('');setExit('');setPage(0);setRemove(undefined);setReset(false)
+    setFocus(undefined);setSearch('');setKind('');setExit('');setPage(0);setRemove(undefined);setReset(false)
   }
   function change(row:Row,patch:{value?:string;target?:Target;enabled?:boolean}){
-    if(row.source==='extra'){
+    setFocus(undefined)
+    if(row.policy){
+      savePolicies(policies.map((p,i)=>i===row.index?{...p,...patch}:p))
+    }else if(row.source==='extra'){
       update({domains:plan.domains.map((d,i)=>row.index===i ? {
         ...d, suffix:patch.value??d.suffix, target:patch.target??d.target, enabled:patch.enabled??d.enabled
       }:d)})
@@ -185,6 +209,7 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites,status,error 
     }
   }
   function move(row:Row,step:number){
+    setFocus(undefined)
     const next=plan.domains.slice()
     next.splice(row.index+step,0,...next.splice(row.index,1))
     update({domains:next})
@@ -196,6 +221,7 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites,status,error 
       next.splice(edit==='new'?0:edit.index,edit==='new'?0:1,...batch)
       const keys=next.filter(d=>d.enabled).map(d=>d.kind+'\n'+d.suffix)
       if (new Set(keys).size!==keys.length)throw new Error('已有相同条件，请直接编辑原规则')
+      setFocus(undefined)
       update({domains:next})
       if(edit==='new'){clear();setKind('extra')}
     }else{
@@ -217,6 +243,20 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites,status,error 
     if (r.source==='app')return r.value.split(/[\\/]/).pop() || r.value
     return r.value
   }
+  if (focus && !focus.rule.source) return <div className="rr" aria-label="路由规则管理" ref={focusNote}>
+    <div className="rr-title">
+      <div><h3>路由规则 <small>连接详情</small></h3></div>
+      <button className="link" onClick={clear}>查看全部规则<ChevronRight size={15}/></button>
+    </div>
+    <div className="rr-focus">
+      <div><b>{focus.rule.title} · {focus.rule.detail}</b>
+        <small>应用与目标　{focus.origin}</small>
+        <small>本次出站　　{focus.via}</small>
+      </div>
+      <span className="rr-locked"><LockKeyhole size={13}/>只读</span>
+    </div>
+    <p>此连接没有可直接定位的编辑条目。可在全部规则中查找其他匹配条件。</p>
+  </div>
   const content=<div className="rr" aria-label="路由规则管理">
     <div className="rr-title">
       <div><h3>路由规则 <small>{list.length} 项</small></h3>
@@ -227,15 +267,26 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites,status,error 
           {catalog.archives?.map((a,i)=><option value={i} key={i}>{i+1}. {a.name} · {a.rows.length} 项</option>)}
         </optgroup>
       </select>
-      {!archive && <button className="primary" onClick={()=>setEdit('new')}><Plus size={15}/>添加规则</button>}
+      {!archive && <>
+        <button className="secondary" onClick={()=>setEdit('new')}>添加单项</button>
+        <button className="primary" onClick={()=>setPolicyEdit(policies.length)}><Plus size={15}/>组合规则</button>
+      </>}
       <button className="icon" title={expanded?'收起大图':'展开大表格'} aria-label={expanded?'收起规则表':'放大规则表'} onClick={()=>setExpanded(!expanded)}>
         {expanded?<Minimize2 size={17}/>:<Maximize2 size={17}/>}
       </button>
     </div>
+    {focus && <div className="rr-focus" ref={focusNote}>
+      <div><b>{focus.rule.title} · {focus.rule.detail}</b>
+        <small>{focus.origin} → {focus.via}</small>
+        <small>{focus.rule.source==='policy'?'按连接命中的组合规则定位。':focus.rule.index == null ? '内核只报告了规则组。下方显示组内相关条件。' :
+          '按本次连接和运行方案定位。修改规则只会影响后续匹配。'}</small>
+      </div>
+      <button className="link" onClick={clear}>查看全部规则<X size={14}/></button>
+    </div>}
     <div className="rr-filters" role="group" aria-label="按出站筛选">
       {['',...kinds].map(id=>{
         const count=id?filtered.filter(({r})=>r.target===id).length:filtered.length
-        if(id==='custom' && !archive)return null
+        if((id==='custom' && !archive) || (archive && (id==='oc'||id==='rules')))return null
         return <button key={id} className={'rr-'+(id||'all')} aria-pressed={exit===id}
           onClick={()=>{setExit(id);setPage(0)}}>
           {id&&<i/>}{id?exits[id as Row['target']]:'全部'} <span>{count}</span>
@@ -264,11 +315,9 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites,status,error 
         <tbody>{results.slice(offset,offset+pageSize).map(({r,n})=>{
           const locked=!!archive || ['private','fixed'].includes(r.kind)
           const isApp=r.source==='app'
-          const pinned=isApp && (plan.codexIsp || plan.codexApi) && /(^|[\\/])(codex|chatgpt|codex-app-server)\.exe$/i.test(r.value)
           const exception=r.source==='base' && (r.kind==='keyword'||r.kind==='suffix'||r.kind==='full') ? priority.get(r.value):undefined
-          const disabled=locked || pinned
-          const target=pinned?(plan.codexApi?'normal':'isp'):r.target
-          const account=!archive && ['suffix','full','keyword'].includes(r.kind) && ispSites.some(d=>r.value===d||r.value.endsWith('.'+d))
+          const disabled=locked
+          const target=r.target
           const deleting=remove?.source===r.source&&remove?.index===r.index
           return <tr key={r.source+r.index} className={r.enabled?'':'rr-muted'}>
             <td>{n}</td>
@@ -277,22 +326,24 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites,status,error 
               <span className={r.kind==='regex' && !query?'rr-expression':undefined} title={r.value}><Highlight value={details(r)} query={query}/></span>
             </div>
             {r.kind==='app'&&<small className="rr-path" title={r.value}>{r.value}</small>}
-            {account && target!=='isp' ? <small className="rr-shadow">网站优先走固定 ISP</small> :
-              exception && exception!==target&&<small className="rr-shadow">完整域名优先走 {exits[exception]}</small>}
+            {r.policy && <small className="rr-path rr-summary" title={describe(r.policy)}>{describe(r.policy)}</small>}
+            {              exception && exception!==target&&<small className="rr-shadow">完整域名优先走 {exits[exception]}</small>}
             {r.kind==='keyword'&&r.value.includes('*')&&<small>原关键词 · 星号按字面匹配</small>}
             </td>
             <td>{typeNames[r.kind]??r.kind}</td>
             <td>
-              {disabled?<span className={'rr-dest rr-'+target}>{exits[target]}</span>:
+              {r.policy?<button className={'rr-dest rr-'+target} onClick={()=>setPolicyEdit(r.index)}>{exits[target]}</button>:disabled?<span className={'rr-dest rr-'+target}>{exits[target]}</span>:
               <select className={'rr-dest rr-'+target} value={target} aria-label={'第 '+n+' 项出站'}
                 onChange={e=>change(r,{target:e.target.value as Target})}>
                 {Object.keys(actions).map(id=><option value={id} key={id}>{exits[id as Target]}</option>)}
               </select>}
             </td>
-            <td>{archive?<small>#{r.slot+1}{!r.enabled?' 已停用':''}</small>:disabled?<span className="rr-locked" title={pinned?'由 Codex 专用策略管理':'保留固定入口与私网直连'}><LockKeyhole size={12}/>固定</span>:
+            <td>{archive?<small>#{r.slot+1}{!r.enabled?' 已停用':''}</small>:disabled?<span className="rr-locked" title="保留固定入口与私网直连"><LockKeyhole size={12}/>固定</span>:
               deleting?<div className="rr-actions">
                 <button className="link rr-delete" onClick={()=>{
-                  if(r.source==='extra')update({domains:plan.domains.filter((_,i)=>i!==r.index)})
+                  setFocus(undefined)
+                  if(r.policy)savePolicies(policies.filter((_,i)=>i!==r.index))
+                  else if(r.source==='extra')update({domains:plan.domains.filter((_,i)=>i!==r.index)})
                   else update({baseRules:base.filter((_,i)=>i!==r.index)})
                   setRemove(undefined)
                 }}>确认删除</button>
@@ -300,6 +351,11 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites,status,error 
               </div>:<div className="rr-actions">
                 <RuleSwitch enabled={r.enabled} label={'启用第 '+n+' 项 '+details(r)} toggle={()=>change(r,{enabled:!r.enabled})}/>
                 {isApp?<button className="link" onClick={()=>{setExpanded(false);openApps()}}>编辑进程</button>:<>
+                {r.policy&&<>
+                  <button className="icon" title="编辑组合规则" aria-label={'编辑第 '+n+' 项'} onClick={()=>setPolicyEdit(r.index)}><Pencil size={14}/></button>
+                  <button className="icon" title="上移" disabled={!r.index} onClick={()=>movePolicy(r.index,-1)}><ArrowUp size={14}/></button>
+                  <button className="icon" title="下移" disabled={r.index===policies.length-1} onClick={()=>movePolicy(r.index,1)}><ArrowDown size={14}/></button>
+                </>}
                 {isDomain(r)&&<button className="icon" title="编辑条件" aria-label={'编辑第 '+n+' 项'} onClick={()=>setEdit(r)}><Pencil size={14}/></button>}
                 {r.source==='extra' && plan.domains.length>1 && <>
                   <button className="icon" title="上移优先规则" disabled={r.index===0} onClick={()=>move(r,-1)}><ArrowUp size={13}/></button>
@@ -331,6 +387,13 @@ export function RouteRules({ plan,catalog,update,openApps,ispSites,status,error 
       </div>
       {expanded&&<button className="secondary" onClick={()=>setExpanded(false)}><Check size={14}/>返回方案</button>}
     </div>
+    {policyEdit!==undefined && <PolicyDialog initial={policies[policyEdit]} target={exit?exit as PolicyTarget:undefined}
+      close={()=>setPolicyEdit(undefined)} submit={rule=>{
+        const next=policies.slice()
+        next[policyEdit]=rule
+        savePolicies(next);setPolicyEdit(undefined)
+        if(policyEdit===policies.length){clear();setKind('policy')}
+      }}/>}
     {edit!==undefined && <RuleDialog initial={edit==='new'?undefined:asDomain(edit)} imported={edit!=='new' && edit.source==='base'}
       accept={accept} close={()=>setEdit(undefined)}/>}
   </div>

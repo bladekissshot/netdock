@@ -259,7 +259,7 @@ fn via_tun(ip: IpAddr) -> bool {
 
 // Native socket, no proxy environment. Verify Windows' route before and after
 // the handshake. This probes the TUN path, not an authenticated Codex request.
-pub fn test_isp_tun(expected: IpAddr) -> bool {
+pub fn test_isp_tun(expected: IpAddr, region: Option<[u8; 2]>) -> bool {
     use std::io::{Read, Write};
     const HOST: &str = "www.cloudflare.com";
     let request = || -> Option<bool> {
@@ -292,7 +292,15 @@ pub fn test_isp_tun(expected: IpAddr) -> bool {
                 let seen = body
                     .lines()
                     .find_map(|s| s.strip_prefix("ip=")?.trim().parse::<IpAddr>().ok());
-                if seen == Some(expected) && body.lines().any(|s| s.trim() == "loc=JP") {
+                if seen == Some(expected)
+                    && region.is_none_or(|code| {
+                        body.lines().any(|s| {
+                            s.trim()
+                                .strip_prefix("loc=")
+                                .is_some_and(|v| v.as_bytes() == code)
+                        })
+                    })
+                {
                     return Some(via_tun(candidate.ip()));
                 }
             }

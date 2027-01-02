@@ -633,21 +633,19 @@ fn template(dir: &Path, core: &Value, landing: &Value) -> Result<Value> {
 }
 
 fn action(target: &str) -> Result<Value> {
-    match target {
-        "normal" => Ok(json!({"outbound":"proxy"})),
-        "isp" => Ok(json!({"outbound":"isp"})),
-        "direct" => Ok(json!({"outbound":"direct"})),
-        "block" => Ok(json!({"action":"reject"})),
-        _ => Err("请选择有效的分流出口".into()),
-    }
+    use super::Exit;
+    let exit = match target {
+        "normal" => Exit::Normal,
+        "isp" => Exit::Isp,
+        "direct" => Exit::Direct,
+        "block" => Exit::Block,
+        _ => return Err("请选择有效的分流出口".into()),
+    };
+    Ok(match exit.tag() {
+        Some(tag) => json!({"outbound":tag}),
+        None => json!({"action":"reject"}),
+    })
 }
-#[cfg(windows)]
-pub(super) const BROWSERS: &str =
-    r"(?i)(^|\\)(chrome|msedge|firefox|brave|vivaldi|opera|arc|zen|waterfox|chromium)\.exe$";
-
-#[cfg(target_os = "macos")]
-pub(super) const BROWSERS: &str = r"(?i)(^|/)(Google Chrome|Microsoft Edge|Firefox|Brave Browser|Vivaldi|Opera|Arc|Zen|Waterfox|Chromium|Safari)\.app/Contents/|(^|/)com\.apple\.WebKit\.Networking$";
-
 #[cfg(target_os = "macos")]
 pub(super) fn pattern(path: &str) -> Result<String> {
     let raw = path.trim().trim_end_matches('/');
@@ -851,7 +849,7 @@ fn normal_rules(
                 if plan.tun {
                     let mut browser = route.clone();
                     browser["inbound"] = json!(["app-tun", "wininet"]);
-                    browser["process_path_regex"] = json!([BROWSERS]);
+                    browser["process_path_regex"] = json!(plan.participants()?);
                     routes.push(browser);
                 }
                 routes.push(route);
@@ -1017,16 +1015,16 @@ pub(super) fn compile_with(
     if plan.tun {
         // Bypass BEFORE sniff/hijack/UDP 443 policies. A non-selected program
         // should not inherit the VPN user's public proxy or DNS rules.
-        matches.push(BROWSERS.to_owned());
+        matches.extend(plan.participants()?);
         // Managed live sessions already guard both Windows inlets before sniffing.
         if live.is_none() {
             rules.push(json!({"type":"logical","mode":"and","rules":[
                 {"inbound":["app-tun"]},{"process_path_regex":matches,"invert":true}
             ],"outbound":"direct"}));
         }
-        // Browsers continue into the imported domestic / overseas rules.
+        // Only processes opted into destination rules continue to the imported rules.
         custom.push(json!({"type":"logical","mode":"and","rules":[
-            {"inbound":["app-tun"]},{"process_path_regex":[BROWSERS],"invert":true}
+            {"inbound":["app-tun"]},{"process_path_regex":plan.participants()?,"invert":true}
         ],"outbound":"direct"}));
     }
     let mut inserted = false;
@@ -1525,12 +1523,12 @@ pub(super) mod tests {
         assert_eq!(r[5]["inbound"][0], "fixed");
         assert_eq!(r[6]["action"], "reject");
         assert_eq!(r[6]["inbound"], json!(["app-tun", "wininet"]));
-        assert_eq!(r[6]["process_path_regex"], json!([BROWSERS]));
+        assert_eq!(r[6]["process_path_regex"], json!(["a^"]));
         assert_eq!(r[7]["inbound"], json!(["normal"]));
         assert_eq!(r[8]["outbound"], "proxy");
         assert_eq!(r[9]["outbound"], "direct");
         assert_eq!(r[9]["rules"][0]["inbound"], json!(["app-tun"]));
-        assert_eq!(r[9]["rules"][1]["process_path_regex"], json!([BROWSERS]));
+        assert_eq!(r[9]["rules"][1]["process_path_regex"], json!(["a^"]));
         assert_eq!(r[10]["outbound"], "isp");
         assert!(!r.to_string().contains("test.exe"));
         let matcher = Regex::new(r[8]["process_path_regex"][0].as_str().unwrap()).unwrap();

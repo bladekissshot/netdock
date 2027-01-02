@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 const FAILED: &str = "无法确认运行中内核的节点选择，请检查托管状态";
 const WAIT: Duration = Duration::from_secs(3);
+pub(super) const MAX_REPLY: usize = 8 * 1024 * 1024;
 #[cfg(windows)]
 pub(super) const FRAME: usize = 23;
 
@@ -74,10 +75,7 @@ impl Controller {
         })
     }
 
-    fn request(&self, group: &str, next: Option<&str>) -> Result<String, String> {
-        if !matches!(group, "proxy" | "isp" | "nd-isp-chain" | "nd-provider") {
-            return Err(FAILED.into());
-        }
+    fn request(&self, path: &str, next: Option<&str>) -> Result<String, String> {
         let dest = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
         let mut stream = TcpStream::connect_timeout(&dest, WAIT).map_err(|_| FAILED)?;
         if !self.bound(self.pid) {
@@ -90,12 +88,15 @@ impl Controller {
             .unwrap_or_default();
         let verb = if next.is_some() { "PUT" } else { "GET" };
         let token = Uuid::from_bytes(*self.token);
-        write!(stream,"{verb} /proxies/{group} HTTP/1.0\r\nHost: {dest}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).map_err(|_|FAILED)?;
+        write!(stream,"{verb} {path} HTTP/1.0\r\nHost: {dest}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).map_err(|_|FAILED)?;
         let mut reply = String::new();
         stream
-            .take(2 * 1024 * 1024)
+            .take(MAX_REPLY as u64 + 1)
             .read_to_string(&mut reply)
             .map_err(|_| FAILED)?;
+        if reply.len() > MAX_REPLY {
+            return Err(FAILED.into());
+        }
         let (header, body) = reply.split_once("\r\n\r\n").ok_or(FAILED)?;
         if !matches!(header.split_whitespace().nth(1), Some("200" | "204")) {
             return Err(FAILED.into());
@@ -103,9 +104,18 @@ impl Controller {
         Ok(body.into())
     }
 
+    pub(super) fn connections(&self) -> Result<String, String> {
+        self.request("/connections", None)
+            .map_err(|_| "无法读取托管连接".into())
+    }
+
     pub(super) fn select(&self, group: &str, next: &str) -> Result<(), String> {
-        self.request(group, Some(next))?;
-        let value: Value = serde_json::from_str(&self.request(group, None)?).map_err(|_| FAILED)?;
+        if !matches!(group, "proxy" | "isp" | "nd-isp-chain" | "nd-provider") {
+            return Err(FAILED.into());
+        }
+        let path = format!("/proxies/{group}");
+        self.request(&path, Some(next))?;
+        let value: Value = serde_json::from_str(&self.request(&path, None)?).map_err(|_| FAILED)?;
         if value["now"] != next {
             return Err(FAILED.into());
         }

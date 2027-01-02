@@ -12,7 +12,7 @@ mod ipv6;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod migration;
 #[cfg(any(windows, target_os = "macos"))]
-mod web;
+mod policy;
 #[cfg(windows)]
 pub(crate) use ipv6::worker as ipv6_worker;
 #[cfg(any(windows, target_os = "macos"))]
@@ -27,8 +27,6 @@ pub(crate) mod runtime;
 #[cfg(any(windows, target_os = "macos"))]
 mod startup;
 #[cfg(any(windows, target_os = "macos"))]
-mod steam;
-#[cfg(any(windows, target_os = "macos"))]
 mod storage;
 #[cfg(any(windows, target_os = "macos"))]
 mod subscriptions;
@@ -38,11 +36,17 @@ mod system;
 #[cfg(windows)]
 mod system;
 #[cfg(any(windows, target_os = "macos"))]
+mod topology;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) mod usage;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use manage::{clear_usage, inspect, monitor_usage, usage_status};
+#[cfg(any(windows, target_os = "macos"))]
 mod tun;
 #[cfg(any(windows, target_os = "macos"))]
 pub use manage::{choose_app, handle, monitor, shutdown, Controller};
 #[cfg(windows)]
-pub(crate) use manage::{codex_route, with_codex_route, CodexRoute};
+pub(crate) use manage::{linked_route, with_linked_route, LinkClient, LinkedRoute};
 
 // The desktop always uses the full managed TUN. The separate mock executable
 // compiles its own narrower, on-link-only adapter policy.

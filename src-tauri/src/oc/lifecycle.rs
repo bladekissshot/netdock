@@ -280,6 +280,12 @@ pub fn startup(app: AppHandle) {
         }
         let result = directory(&app).and_then(|dir| preflight(&dir, bus));
         let saved = vault::load();
+        if let (Ok(record), Ok(mut summary)) = (&saved, state.profile_summary.lock()) {
+            *summary = record
+                .as_ref()
+                .map(Record::summary)
+                .unwrap_or(serde_json::json!({"configured":false}));
+        }
         let Ok(mut runtime) = state.runtime.lock() else {
             return;
         };

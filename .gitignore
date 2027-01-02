@@ -57,6 +57,7 @@ secrets.*
 .netdock/
 profile.json
 plan.json
+netdock-api.json
 startup.json
 system-proxy.restore.json
 guiConfigs/

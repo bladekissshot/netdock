@@ -174,7 +174,6 @@ mod tests {
             route_mode: "direct".into(),
             clear_proxy: true,
             tun: true,
-            codex_isp: true,
             bypass: Some("localhost".into()),
             port: 20808,
             isp_port: 20809,
@@ -192,7 +191,6 @@ mod tests {
         };
         assert!(prefs.plan(&legacy).unwrap() == legacy);
         legacy.tun = false;
-        legacy.codex_isp = false;
         assert!(prefs.plan(&legacy).unwrap() == legacy);
         legacy.system_proxy = false;
         assert!(prefs.plan(&legacy).unwrap() == legacy);
