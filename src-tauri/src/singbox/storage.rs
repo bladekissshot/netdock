@@ -299,7 +299,9 @@ mod tests {
     use super::*;
     #[test]
     fn local_upgrade_only_applies_to_legacy_plans() {
-        let dir = tempfile::tempdir().unwrap();
+        // macOS can expose TMPDIR via /var, a symlink to /private/var.
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
         let mut raw = serde_json::json!(Plan::default());
         raw.as_object_mut().unwrap().remove("routing");
         raw["codexIsp"] = serde_json::json!(true);
